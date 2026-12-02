@@ -69,7 +69,25 @@ Config file created with default values.
 
 ## For MicroPython environments:
 
-Copy `aiomqttc.py` to your device
+The library is a single, self-contained file with no dependency on the example
+application code — copy `aiomqttc.py` to your device and import it directly:
+
+```python
+from aiomqttc import MQTTClient
+```
+
+Bringing up the network interface (Wi-Fi, Ethernet, PPP, ...) is the
+application's responsibility; the client only needs an interface that is already
+up and a broker `host`/`port`. The same `aiomqttc.py` runs unchanged on CPython.
+
+## Tests
+
+A dependency-free test suite (no pytest required) runs on both CPython and
+MicroPython:
+
+```bash
+python run_tests.py
+```
 
 ## Configuration
 

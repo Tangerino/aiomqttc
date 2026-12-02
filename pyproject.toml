@@ -1,6 +1,6 @@
 [project]
 name = "aiomqttc"
-version = "1.0.7"
+version = "1.0.8"
 description = "aiomqttc - Asynchronous MQTT Client for Micropython and Python"
 authors = [
     { name = "Carlos Tangerino", email = "carlos.tangerino@gmail.com" }
@@ -30,7 +30,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/Tangerino/aiomqttc.git"
-Documentation = "https://github.com/Tangerino/aiomqttc.git"
+Documentation = "https://github.com/Tangerino/aiomqttc.git/API_DOCUMENTATION.md"
 Source = "https://github.com/Tangerino/aiomqttc.git"
 Issues = "https://github.com/Tangerino/aiomqttc/issues"
 
@@ -43,7 +43,7 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["aiomqttc", "main", "wifi", "config"]
+py-modules = ["aiomqttc"]
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]
@@ -56,7 +56,16 @@ fix = true
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP"]
-ignore = ["E501", "RUF012"]
+ignore = [
+    "E501",
+    "RUF012",
+    # ``except asyncio.TimeoutError`` must stay: on MicroPython it is not an
+    # alias of the builtin ``TimeoutError``, so the rewrite breaks timeouts.
+    "UP041",
+    # ``arg: T = None`` is kept as is; annotations are not evaluated on
+    # MicroPython and the implicit Optional is harmless.
+    "RUF013",
+]
 extend-select = ["I", "UP", "RUF"]
 
 [tool.ruff.format]
