@@ -12,6 +12,13 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- On MicroPython, error paths raised `NameError`: the module used the builtins
+  `TimeoutError` and `ConnectionError`, which MicroPython does not have. A
+  timeout while reading a packet, or sending while disconnected, now behaves as
+  on CPython. On MicroPython `ConnectionError` is `OSError`.
+
 ## [1.0.8] - 2026-12-02
 
 ### Fixed
