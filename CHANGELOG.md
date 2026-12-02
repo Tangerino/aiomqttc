@@ -12,6 +12,29 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+## [1.0.8] - 2026-12-02
+
+### Fixed
+
+- `aiomqttc.py` on `main` no longer parsed after the API documentation commit
+  (`22ef180`): a duplicated `_read_packet` fragment and repeated constructor
+  arguments caused an `IndentationError` on import, on both CPython and
+  MicroPython ([#8](https://github.com/Tangerino/aiomqttc/issues/8),
+  [#9](https://github.com/Tangerino/aiomqttc/issues/9)).
+
+### Added
+
+- Dependency-free test suite that runs on CPython and MicroPython:
+  `python run_tests.py`.
+- `package.json`, so a board can install the module with
+  `mpremote mip install github:Tangerino/aiomqttc`.
+
+### Changed
+
+- Only `aiomqttc.py` is packaged; the example application files (`main`, `wifi`,
+  `config`) are no longer installed as top-level modules.
+- `LICENSE` now carries the full Unlicense text.
+
 ## [1.0.4] - 2025-05-20
 
 ### Added
