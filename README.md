@@ -70,7 +70,21 @@ Config file created with default values.
 ## For MicroPython environments:
 
 The library is a single, self-contained file with no dependency on the example
-application code — copy `aiomqttc.py` to your device and import it directly:
+application code. Install it with
+[`mip`](https://docs.micropython.org/en/latest/reference/packages.html):
+
+```bash
+mpremote mip install github:Tangerino/aiomqttc
+```
+
+or, from the REPL of a board that is already online:
+
+```python
+import mip
+mip.install("github:Tangerino/aiomqttc")
+```
+
+Or simply copy `aiomqttc.py` to your device. Either way, import it directly:
 
 ```python
 from aiomqttc import MQTTClient
