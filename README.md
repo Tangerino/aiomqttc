@@ -69,7 +69,20 @@ Config file created with default values.
 
 ## For MicroPython environments:
 
-Copy `aiomqttc.py` to your device
+Install with [`mip`](https://docs.micropython.org/en/latest/reference/packages.html):
+
+```bash
+mpremote mip install github:Tangerino/aiomqttc
+```
+
+or, from the REPL of a board that is already online:
+
+```python
+import mip
+mip.install("github:Tangerino/aiomqttc")
+```
+
+Or simply copy `aiomqttc.py` to your device.
 
 ## Configuration
 
