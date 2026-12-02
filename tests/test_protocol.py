@@ -127,14 +127,22 @@ async def _noop(*args, **kwargs):
     return None
 
 
-async def test_send_without_stream_raises_oserror():
+# What a send without a connection raises: the builtin on CPython, and OSError
+# on MicroPython, where the module defines ConnectionError as that.
+try:
+    _ConnectionError = ConnectionError
+except NameError:
+    _ConnectionError = OSError
+
+
+async def test_send_without_stream_raises_connection_error():
     p = _proto()
     p.stream = None
     try:
         await p._send_packet(MQTTProtocol.PINGREQ, b"")
-    except OSError:
+    except _ConnectionError:
         return
-    raise AssertionError("expected OSError")
+    raise AssertionError("expected ConnectionError")
 
 
 async def test_subscribe_keeps_the_error_of_a_failed_read():
