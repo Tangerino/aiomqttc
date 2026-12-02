@@ -17,6 +17,18 @@ console = Console()
 
 __version__ = "1.0.8"
 
+# MicroPython has no TimeoutError or ConnectionError built in. Without these
+# names, ``except TimeoutError:`` raises NameError as soon as any exception
+# reaches it, and ``raise ConnectionError(...)`` raises NameError instead.
+try:
+    TimeoutError
+except NameError:
+    TimeoutError = asyncio.TimeoutError
+try:
+    ConnectionError
+except NameError:
+    ConnectionError = OSError
+
 # Determine if running on MicroPython
 _IS_MICROPYTHON = sys.implementation.name == "micropython"
 _IS_ESP32 = sys.platform == "esp32" if _IS_MICROPYTHON else False
