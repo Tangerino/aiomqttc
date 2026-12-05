@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-05
+
 ### Upgrading from 1.0.x
 
 Two changes can affect an existing application. Neither changes the API.
