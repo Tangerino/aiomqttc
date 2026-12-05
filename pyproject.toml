@@ -1,6 +1,6 @@
 [project]
 name = "aiomqttc"
-version = "1.0.8"
+version = "1.0.9"
 description = "aiomqttc - Asynchronous MQTT Client for Micropython and Python"
 authors = [
     { name = "Carlos Tangerino", email = "carlos.tangerino@gmail.com" }
