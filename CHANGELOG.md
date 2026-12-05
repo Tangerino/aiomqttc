@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-05
+
 ### Added
 
 - `MQTTClient(ack_timeout=5)`: how long a QoS 1 `publish()` waits for its
