@@ -413,12 +413,17 @@ class StreamConnection:
             self._buffer.clear()
             return bytes(result)
 
+    _CHUNK = 512  # bytes asked of the socket at a time, at least
+
     def at_eof(self) -> bool:
         return self._eof
 
     async def buffered_read(self, size: int):
         while len(self._buffer) < size:
-            chunk = await self.read(size - len(self._buffer))
+            # Ask for more than is missing: whatever else has arrived comes in
+            # the same read and waits in the buffer. Each read is a round
+            # through the scheduler, and a packet would otherwise take three.
+            chunk = await self.read(max(size - len(self._buffer), self._CHUNK))
             if not chunk:
                 break
             self._buffer.extend(chunk)
@@ -430,11 +435,16 @@ class StreamConnection:
         if self._debug:
             print("Closing connection")
         if self.writer:
-            if self.platform == self.MP:
-                await self.writer.aclose()  # type: ignore[attr-defined]
-            else:
-                self.writer.close()
-                await self.writer.wait_closed()
+            try:
+                if self.platform == self.MP:
+                    await self.writer.aclose()  # type: ignore[attr-defined]
+                else:
+                    self.writer.close()
+                    await self.writer.wait_closed()
+            except Exception as e:
+                # Closing a connection the network already tore down.
+                if self._debug:
+                    print(f"Error closing connection: {e}")
 
     async def __aenter__(self):
         return self
@@ -607,6 +617,30 @@ class MqttStats:
         }
 
 
+class ProtocolViolation(Exception):
+    """The broker sent something MQTT 3.1.1 does not allow."""
+
+
+def _valid_utf8_string(raw) -> bool:
+    """True if ``raw`` may be an MQTT string: UTF-8 without U+0000 or surrogates.
+
+    [MQTT-1.5.3-1] [MQTT-1.5.3-2]. Not every runtime rejects surrogates when
+    decoding, so they are looked for here: they encode as ED A0..BF xx.
+    """
+    if b"\x00" in raw:
+        return False
+    i = raw.find(b"\xed")
+    while i >= 0:
+        if i + 1 < len(raw) and raw[i + 1] >= 0xA0:
+            return False
+        i = raw.find(b"\xed", i + 1)
+    try:
+        raw.decode()
+    except Exception:  # UnicodeError; the exact class differs between runtimes
+        return False
+    return True
+
+
 class MQTTProtocol:
     """
     Handles the MQTT protocol logic, including packet creation and parsing.
@@ -641,6 +675,17 @@ class MQTTProtocol:
     PINGREQ = 0xC0
     PINGRESP = 0xD0
     DISCONNECT = 0xE0
+    # Everything a broker may send besides PUBLISH, with its fixed flags.
+    _FROM_BROKER = (
+        CONNACK,
+        PUBACK,
+        PUBREC,
+        PUBREL,
+        PUBCOMP,
+        SUBACK,
+        UNSUBACK,
+        PINGRESP,
+    )
 
     CONNACK_CODES = {
         0: "Connection accepted",
@@ -661,6 +706,9 @@ class MQTTProtocol:
         self.timeout_sec = 10
         self.stream: StreamConnection = None
         self._pending_pubacks = {}
+        self._pending_order = []  # pids of _pending_pubacks, oldest first
+        self._max_pending = 16  # unacknowledged QoS 1 messages kept to re-send
+        self._puback_events = {}  # pid -> Event set when its PUBACK arrives
         self._ack_timeout_sec = 5  # seconds
         # self._retry_task = asyncio.create_task(self._retry_pubacks_loop()) # TODO: Re-evaluate retry task
 
@@ -807,6 +855,7 @@ class MQTTProtocol:
                 retain,
                 False,  # not duplicate on first send
             )
+            self._pending_order.append(pid)
         else:
             pid = 0
         packet.extend(message)
@@ -815,19 +864,69 @@ class MQTTProtocol:
         if retain:
             flags |= 1
 
-        await self._send_packet(self.PUBLISH | flags, packet)
+        if qos != 1:
+            await self._send_packet(self.PUBLISH | flags, packet)
+            return True
 
-        if qos == 1:  # Wait for PUBACK manually
-            start = ticks_ms()
-            while True:
-                await asyncio.sleep(0.1)
-                if pid not in self._pending_pubacks:
-                    return True
-                if ticks_diff(ticks_ms(), start) > self._ack_timeout_sec * 1000:
-                    log(f"Timeout waiting for PUBACK for PID {pid}")
-                    self._pending_pubacks.pop(pid, None)
-                    return False
-        return True
+        # The receive loop sets the event when the PUBACK arrives, so the
+        # caller resumes at once instead of on the next poll.
+        acked = asyncio.Event()
+        self._puback_events[pid] = acked
+        try:
+            await self._send_packet(self.PUBLISH | flags, packet)
+            await asyncio.wait_for(acked.wait(), self._ack_timeout_sec)
+            if pid in self._pending_pubacks:
+                # Woken by close(): the connection went away, not a PUBACK.
+                log(f"Connection lost waiting for PUBACK for PID {pid}")
+                self._unacknowledged(pid)
+                return False
+            return True
+        except asyncio.TimeoutError:
+            log(f"Timeout waiting for PUBACK for PID {pid}")
+            self._unacknowledged(pid)
+            return False
+        finally:
+            self._puback_events.pop(pid, None)
+
+    def _forget(self, pid):
+        """Drops a QoS 1 message from the ones waiting for a PUBACK."""
+        if self._pending_pubacks.pop(pid, None) is not None:
+            self._pending_order.remove(pid)
+
+    def _unacknowledged(self, pid):
+        """A QoS 1 publish gave up waiting for its PUBACK.
+
+        With a persistent session (clean_session=False) the message stays, to
+        be sent again when the client reconnects [MQTT-4.4.0-1]. Only the
+        newest ``_max_pending`` are kept, so a broker that never answers
+        cannot exhaust the memory of a small device. With a clean session
+        there is nothing to resume, and the message is dropped.
+        """
+        if self.client.clean_session:
+            self._forget(pid)
+            return
+        while len(self._pending_order) > self._max_pending:
+            oldest = self._pending_order[0]
+            log(f"Too many unacknowledged messages, dropping PID {oldest}")
+            self._forget(oldest)
+
+    async def resume_session(self):
+        """Called after each successful CONNECT, before anything else is sent.
+
+        A clean session starts empty [MQTT-3.1.2-6]. A persistent one sends
+        again, with DUP set and their original packet identifiers, the QoS 1
+        messages that were never acknowledged, in the order they were first
+        sent [MQTT-4.4.0-1] [MQTT-4.6.0-1].
+        """
+        if self.client.clean_session:
+            self._pending_pubacks.clear()
+            self._pending_order[:] = []
+            return
+        for pid in list(self._pending_order):
+            ts, topic, message, qos, retain, _dup = self._pending_pubacks[pid]
+            log(f"Sending again QoS 1 message PID {pid}")
+            await self._resend_qos1(pid, topic, message, qos, retain, dup=True)
+            self._pending_pubacks[pid] = (ts, topic, message, qos, retain, True)
 
     async def subscribe(
         self, topic: str, qos: int = 0, timeout_sec: int = 5
@@ -961,12 +1060,25 @@ class MQTTProtocol:
 
             resp = await self._read_packet()  # This can raise TimeoutError
             if not resp:
-                # No full packet available right now, but connection might still be fine
+                if self.stream.at_eof():
+                    # Reads wait for data, so nothing read means the broker
+                    # closed the connection: say so now, not a pause later.
+                    log("handle_packet: connection closed by the broker.")
+                    return False
                 await asyncio.sleep(0.05)
                 return True
 
             packet_type, payload = resp
             self.client.last_rx = ticks_ms()
+
+            # A packet a broker cannot send, or with reserved flags changed, is
+            # a protocol violation: the connection must be closed
+            # [MQTT-2.2.2-2] [MQTT-4.8.0-1]. PUBLISH has no reserved flags.
+            if (
+                packet_type & 0xF0 != self.PUBLISH
+                and packet_type not in self._FROM_BROKER
+            ):
+                raise ProtocolViolation("unexpected packet " + hex(packet_type))
 
             if packet_type == self.PINGRESP:
                 if self.client.on_ping:
@@ -977,8 +1089,13 @@ class MQTTProtocol:
             elif packet_type & 0xF0 == self.PUBLISH:
                 qos = (packet_type & 0x06) >> 1
                 retain = packet_type & 0x01
+                if qos == 3:  # [MQTT-3.3.1-4]
+                    raise ProtocolViolation("PUBLISH with both QoS bits set")
                 topic_len = struct.unpack("!H", payload[:2])[0]
-                topic = payload[2 : 2 + topic_len].decode()
+                raw_topic = payload[2 : 2 + topic_len]
+                if not _valid_utf8_string(raw_topic):
+                    raise ProtocolViolation("PUBLISH topic is not a valid string")
+                topic = raw_topic.decode()
                 offset = 2 + topic_len
 
                 if qos > 0:
@@ -1004,7 +1121,10 @@ class MQTTProtocol:
                 if len(payload) >= 2:
                     pid = struct.unpack("!H", payload[:2])[0]
                     log(f"PUBACK received for PID {pid}")
-                    self._pending_pubacks.pop(pid, None)
+                    self._forget(pid)
+                    acked = self._puback_events.get(pid)
+                    if acked:
+                        acked.set()
 
             elif packet_type == self.SUBACK:
                 if len(payload) >= 3:
@@ -1014,8 +1134,14 @@ class MQTTProtocol:
 
                     for topic, sub in self.client.subscriptions.items():
                         if isinstance(sub, dict) and sub.get("pid") == pid:
-                            sub["confirmed"] = True
-                            log(f"Subscription to {topic} confirmed")
+                            if granted_qos & 0x80:
+                                # 0x80 is the broker refusing the subscription.
+                                sub["refused"] = True
+                                log(f"Subscription to {topic} refused")
+                            else:
+                                sub["confirmed"] = True
+                                sub["granted_qos"] = granted_qos
+                                log(f"Subscription to {topic} confirmed")
                             break
 
             elif packet_type == self.UNSUBACK:
@@ -1026,6 +1152,10 @@ class MQTTProtocol:
 
         except TimeoutError:
             log("Packet read timeout")
+            return False
+
+        except ProtocolViolation as e:
+            log(f"Protocol violation by the broker, closing: {e}")
             return False
 
         except Exception as e:
@@ -1058,15 +1188,17 @@ class MQTTProtocol:
                 break
             multiplier *= 128
             if multiplier > 128 * 128 * 128:
-                raise Exception("Malformed remaining length (exceeds 4 bytes)")
+                raise ProtocolViolation("remaining length longer than 4 bytes")
 
         payload = (
             await self.stream.buffered_read(remaining_length)
             if remaining_length > 0
             else b""
         )
-        if payload is None:
-            log("No payload received")
+        if payload is None or len(payload) < remaining_length:
+            # The connection ended inside the packet. What did arrive is not
+            # a packet, so it must not reach the application.
+            log("Connection closed in the middle of a packet")
             return None
 
         if self.verbose == 2:
@@ -1164,9 +1296,13 @@ class MQTTProtocol:
         return struct.pack("!H", len(s)) + s
 
     def _get_packet_id(self):
-        self.pid = (self.pid + 1) % 65535
-        if self.pid == 0:
-            self.pid = 1
+        while True:
+            self.pid = (self.pid + 1) % 65535
+            if self.pid == 0:
+                self.pid = 1
+            # An id still waiting for its PUBACK is in use [MQTT-2.3.1-2].
+            if self.pid not in self._pending_pubacks:
+                break
         # log(f"Generated new packet ID: {self.pid}")
         return self.pid
 
@@ -1181,6 +1317,10 @@ class MQTTProtocol:
         if self.stream:
             await self.stream.close()
             self.stream = None
+        # Nobody will acknowledge on a closed connection: release whoever is
+        # waiting for a PUBACK instead of leaving them to time out.
+        for acked in self._puback_events.values():
+            acked.set()
 
     async def _retry_pubacks_loop(self):
         RETRY_INTERVAL = 2_000  # ms
@@ -1335,6 +1475,7 @@ class MQTTClient:
 
         self._ping_task = None
         self._receive_task = None
+        self._disconnecting = False
         self.stats: MqttStats = stats or MqttStats()
         self.protocol = MQTTProtocol(self)
         self.clean_session = clean_session
@@ -1410,6 +1551,7 @@ class MQTTClient:
             self._receive_task = asyncio.create_task(self._receive_loop())
             if self.keepalive > 0:
                 self._ping_task = asyncio.create_task(self._keep_alive())
+            await self.protocol.resume_session()
 
             if self.on_connect:
                 await self.on_connect(self, 0)
@@ -1509,8 +1651,8 @@ class MQTTClient:
                     break
 
             if ticks_diff(now, self.last_rx) > self.keepalive * 1000 * 1.5:
-                log("Server timeout, reconnecting")
-                self.mark_disconnected()
+                log("Server timeout, closing the connection")
+                await self.handle_disconnect()
                 break
 
             await asyncio.sleep(1)
@@ -1525,8 +1667,8 @@ class MQTTClient:
             try:
                 ok = await self.protocol.handle_packet()
                 if not ok:
-                    log("Receive error, stopping loop")
-                    self.mark_disconnected()
+                    log("Receive error, closing the connection")
+                    await self.handle_disconnect()
                     break
             except TimeoutError:
                 if not self.connected:
@@ -1546,40 +1688,51 @@ class MQTTClient:
         if return_code is not None:
             self._last_error_code = return_code
 
-        # Cancel tasks safely
-        for task in [self._ping_task, self._receive_task]:
-            if task:
+        if self._disconnecting:
+            # A second caller (say, a publish that failed while the receive
+            # loop was already cleaning up) must not cancel that cleanup.
+            return
+        self._disconnecting = True
+        try:
+            # Cancel tasks safely. This may be running inside one of them (the
+            # loop that noticed the problem): that one ends by itself, and
+            # cancelling it here would abort this very cleanup.
+            current = asyncio.current_task()
+            for task in [self._ping_task, self._receive_task]:
+                if task and task is not current:
+                    try:
+                        task.cancel()
+                        await task  # Ensure the task is fully canceled
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as e:
+                        log(f"Error canceling task: {e}")
+
+            self._ping_task = None
+            self._receive_task = None
+
+            await self.protocol.close()
+
+            if was_connected and self.on_disconnect:
                 try:
-                    task.cancel()
-                    await task  # Ensure the task is fully canceled
-                except asyncio.CancelledError:
-                    pass
+                    await self.on_disconnect(self, return_code)
                 except Exception as e:
-                    log(f"Error canceling task: {e}")
+                    log(f"Error in on_disconnect callback: {e}")
 
-        self._ping_task = None
-        self._receive_task = None
+            if return_code:
+                log(
+                    f"Disconnected from broker: {self.protocol.get_error_message(return_code)}"
+                )
+            else:
+                log("Disconnected from broker")
 
-        await self.protocol.close()
-
-        if was_connected and self.on_disconnect:
-            try:
-                await self.on_disconnect(self, return_code)
-            except Exception as e:
-                log(f"Error in on_disconnect callback: {e}")
-
-        if return_code:
-            log(
-                f"Disconnected from broker: {self.protocol.get_error_message(return_code)}"
+            should_reconnect = was_connected or (
+                return_code and return_code in self.protocol.RECONNECTABLE_ERRORS
             )
-        else:
-            log("Disconnected from broker")
-
-        should_reconnect = was_connected or (
-            return_code and return_code in self.protocol.RECONNECTABLE_ERRORS
-        )
-        if should_reconnect:
-            asyncio.create_task(self._reconnect())  # noqa: RUF006 - ephemeral, run-and-die
+            if should_reconnect:
+                asyncio.create_task(self._reconnect())  # noqa: RUF006 - ephemeral, run-and-die
+        finally:
+            self._disconnecting = False
 
     async def _reconnect(self):
         if self.reconnect_interval <= 0 or self.max_reconnect_interval <= 0:

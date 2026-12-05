@@ -10,9 +10,17 @@ from tests._framework import assert_equal, assert_is_none, assert_true
 
 
 class _FakeClient:
-    """MQTTProtocol only reads ``client.verbose`` during construction."""
+    """What MQTTProtocol reads from its client."""
 
     verbose = 0
+    clean_session = True
+    on_message = None
+    on_ping = None
+    last_rx = 0
+
+    def __init__(self):
+        self.subscriptions = {}
+        self.stats = aiomqttc.MqttStats()
 
 
 def _proto():
@@ -172,3 +180,271 @@ async def test_handle_packet_returns_false_on_timeout():
     with _QuietLog():
         ok = await p.handle_packet()
     assert_equal(ok, False)
+
+
+# --- QoS 1 acknowledgement --------------------------------------------------
+
+
+async def test_publish_qos1_returns_when_the_puback_arrives():
+    async def read_puback():
+        return MQTTProtocol.PUBACK, bytes([0, 1])
+
+    p = _proto()
+    p.stream = _OpenStream()
+    p._send_packet = _noop
+    p._read_packet = read_puback
+    with _QuietLog():
+        task = asyncio.create_task(p.publish("a/b", b"x", 1))
+        await asyncio.sleep(0)  # let publish() send and start waiting
+        await p.handle_packet()
+        ok = await asyncio.wait_for(task, 1)
+    assert_equal(ok, True)
+    assert_equal(p._pending_pubacks, {})
+    assert_equal(p._puback_events, {})
+
+
+async def test_publish_qos1_times_out_without_puback():
+    p = _proto()
+    p.stream = _OpenStream()
+    p._send_packet = _noop
+    p._ack_timeout_sec = 0.05
+    with _QuietLog():
+        ok = await p.publish("a/b", b"x", 1)
+    assert_equal(ok, False)
+    assert_equal(p._pending_pubacks, {})
+    assert_equal(p._puback_events, {})
+
+
+# --- packets cut short by a lost connection --------------------------------
+
+
+class _ChunkStream(_OpenStream):
+    """Hands out fixed answers to buffered_read(), then nothing (EOF)."""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    async def buffered_read(self, size):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+async def test_read_packet_returns_a_whole_packet():
+    p = _proto()
+    p.stream = _ChunkStream([bytes([0x30]), bytes([5]), b"\x00\x01tpp"])
+    assert_equal(await p._read_packet(), (0x30, b"\x00\x01tpp"))
+
+
+async def test_read_packet_drops_a_packet_cut_short():
+    # The header announces 100 bytes; the connection ends after 5 of them.
+    p = _proto()
+    p.stream = _ChunkStream([bytes([0x30]), bytes([100]), b"\x00\x01tpp"])
+    with _QuietLog():
+        assert_is_none(await p._read_packet())
+
+
+# --- QoS 1 messages of a persistent session --------------------------------
+
+
+class _Sent:
+    """Stands in for _send_packet and keeps what was sent."""
+
+    def __init__(self):
+        self.packets = []
+
+    async def __call__(self, packet_type, payload):
+        self.packets.append((packet_type, bytes(payload)))
+
+
+async def _publish_unacknowledged(p, topic, message):
+    p._ack_timeout_sec = 0.02
+    with _QuietLog():
+        assert_equal(await p.publish(topic, message, 1), False)
+
+
+async def test_persistent_session_sends_unacknowledged_again_with_dup():
+    p = _proto()
+    p.client.clean_session = False
+    p.stream = _OpenStream()
+    p._send_packet = sent = _Sent()
+    await _publish_unacknowledged(p, "a", b"1")
+    await _publish_unacknowledged(p, "b", b"2")
+    first = list(sent.packets)
+    del sent.packets[:]
+    with _QuietLog():
+        await p.resume_session()
+    # Same packets, in the same order, now with the DUP flag (0x08).
+    assert_equal(sent.packets, [(t | 0x08, body) for t, body in first])
+    assert_equal(p._pending_order, [1, 2])
+
+
+async def test_persistent_session_stops_resending_after_the_puback():
+    async def read_puback():
+        return MQTTProtocol.PUBACK, bytes([0, 1])
+
+    p = _proto()
+    p.client.clean_session = False
+    p.stream = _OpenStream()
+    p._send_packet = sent = _Sent()
+    await _publish_unacknowledged(p, "a", b"1")
+    p._read_packet = read_puback
+    del sent.packets[:]
+    with _QuietLog():
+        await p.handle_packet()
+        await p.resume_session()
+    assert_equal(sent.packets, [])
+    assert_equal(p._pending_pubacks, {})
+
+
+async def test_clean_session_keeps_nothing_to_send_again():
+    p = _proto()
+    p.stream = _OpenStream()
+    p._send_packet = sent = _Sent()
+    await _publish_unacknowledged(p, "a", b"1")
+    del sent.packets[:]
+    with _QuietLog():
+        await p.resume_session()
+    assert_equal(sent.packets, [])
+    assert_equal(p._pending_order, [])
+
+
+async def test_persistent_session_keeps_only_the_newest_unacknowledged():
+    p = _proto()
+    p.client.clean_session = False
+    p.stream = _OpenStream()
+    p._send_packet = _noop
+    p._max_pending = 2
+    for i in range(4):
+        await _publish_unacknowledged(p, "a", bytes([i]))
+    assert_equal(p._pending_order, [3, 4])
+
+
+def test_packet_id_skips_ids_waiting_for_a_puback():
+    p = _proto()
+    p._pending_pubacks[1] = None
+    p._pending_pubacks[2] = None
+    assert_equal(p._get_packet_id(), 3)
+
+
+# --- what a broker must not send -------------------------------------------
+
+
+def _publish_packet(topic, flags=0):
+    return MQTTProtocol.PUBLISH | flags, struct.pack("!H", len(topic)) + topic + b"x"
+
+
+async def _handle(packet):
+    """Feeds one packet to handle_packet; returns (its result, messages)."""
+    messages = []
+
+    async def read():
+        return packet
+
+    async def on_message(_protocol, topic, payload, _retain):
+        messages.append((topic, payload))
+
+    p = _proto()
+    p.stream = _OpenStream()
+    p._read_packet = read
+    p.client.on_message = on_message
+    with _QuietLog():
+        ok = await p.handle_packet()
+    return ok, messages
+
+
+async def test_a_valid_publish_is_delivered():
+    assert_equal(await _handle(_publish_packet(b"a/b")), (True, [("a/b", b"x")]))
+
+
+async def test_reserved_flags_close_the_connection():
+    assert_equal(await _handle((MQTTProtocol.PINGRESP | 0x0F, b"")), (False, []))
+
+
+async def test_unknown_packet_type_closes_the_connection():
+    assert_equal(await _handle((0xF0, b"")), (False, []))
+
+
+async def test_publish_with_qos_3_closes_the_connection():
+    assert_equal(await _handle(_publish_packet(b"a/b", 0x06)), (False, []))
+
+
+async def test_publish_with_null_in_topic_closes_the_connection():
+    assert_equal(await _handle(_publish_packet(b"a/\x00b")), (False, []))
+
+
+async def test_publish_with_surrogate_in_topic_closes_the_connection():
+    assert_equal(await _handle(_publish_packet(b"a/\xed\xa0\x80")), (False, []))
+
+
+async def test_publish_keeps_a_byte_order_mark_in_the_topic():
+    ok, messages = await _handle(_publish_packet(b"\xef\xbb\xbfa"))
+    assert_equal(ok, True)
+    assert_equal(messages[0][0], "\ufeffa")
+
+
+async def _suback(code):
+    async def read():
+        return MQTTProtocol.SUBACK, bytes([0, 7, code])
+
+    p = _proto()
+    p.stream = _OpenStream()
+    p._read_packet = read
+    p.client.subscriptions["a/b"] = {"pid": 7, "qos": 1, "confirmed": False}
+    with _QuietLog():
+        await p.handle_packet()
+    return p.client.subscriptions["a/b"]
+
+
+async def test_suback_with_a_lower_qos_confirms_the_subscription():
+    sub = await _suback(0)
+    assert_equal(sub["confirmed"], True)
+    assert_equal(sub["granted_qos"], 0)
+
+
+async def test_suback_0x80_marks_the_subscription_refused():
+    sub = await _suback(0x80)
+    assert_equal(sub["confirmed"], False)
+    assert_equal(sub.get("refused"), True)
+
+
+# --- reading from the socket ------------------------------------------------
+
+
+class _FakeReader:
+    """Gives out what 'arrived', at most as much as asked; then EOF."""
+
+    def __init__(self, data):
+        self.data = data
+        self.reads = 0
+
+    async def read(self, n):
+        self.reads += 1
+        out, self.data = self.data[:n], self.data[n:]
+        return out
+
+
+async def test_buffered_read_takes_what_arrived_in_one_read():
+    # Two packets that came together cost one read of the socket, not six.
+    reader = _FakeReader(b"\x30\x05\x00\x01tpp" + b"\xd0\x00")
+    p = _proto()
+    p.stream = aiomqttc.StreamConnection(reader, None, False)
+    assert_equal(await p._read_packet(), (0x30, b"\x00\x01tpp"))
+    assert_equal(await p._read_packet(), (0xD0, b""))
+    assert_equal(reader.reads, 1)
+
+
+async def test_buffered_read_still_reads_a_packet_larger_than_a_chunk():
+    body = b"\x00\x01t" + b"x" * 3000
+    reader = _FakeReader(b"\x30\xbb\x17" + body)  # remaining length 3003
+    p = _proto()
+    p.stream = aiomqttc.StreamConnection(reader, None, False)
+    assert_equal(await p._read_packet(), (0x30, body))
+
+
+async def test_handle_packet_reports_a_closed_connection_at_once():
+    p = _proto()
+    p.stream = aiomqttc.StreamConnection(_FakeReader(b""), None, False)
+    t0 = aiomqttc.ticks_ms()
+    with _QuietLog():
+        ok = await p.handle_packet()
+    assert_equal(ok, False)
+    assert_true(aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0) < 40)

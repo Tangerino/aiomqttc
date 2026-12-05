@@ -47,6 +47,7 @@ MQTTClient(
 *   `verbose` (int): Logging verbosity (0: off, 1: info, 2: debug with packet dumps). Default: `0`.
 *   `stats` (MqttStats | None): An MqttStats instance for collecting statistics.
 *   `clean_session` (bool): MQTT clean session flag. Default: `True`.
+    With `False`, QoS 1 messages that were not acknowledged are sent again on reconnection.
 *   `will_topic` (str | None): Last will topic.
 *   `will_message` (str | bytes | None): Last will message.
 *   `will_qos` (int): QoS for the last will message. Default: `0`.
@@ -77,7 +78,7 @@ Publishes a message to a given topic.
     *   `qos` (int): Quality of Service level (0, 1). QoS 2 is not supported. Default: `0`.
     *   `retain` (bool): If True, the message is retained by the broker. Default: `False`.
 *   **Returns:**
-    *   (bool | None): `True` if the message was successfully sent (for QoS 0) or acknowledged (for QoS 1). `False` if PUBACK was not received in time for QoS 1. `None` if the client is not connected and cannot connect, or if an unexpected error occurs.
+    *   (bool | None): `True` if the message was successfully sent (for QoS 0) or acknowledged (for QoS 1). `False` if PUBACK was not received in time for QoS 1, or the connection was lost while waiting for it. With `clean_session=False` such a message is kept (the newest 16) and sent again by the client itself, with the DUP flag, on the next successful connection; publishing it again from the application would deliver it twice. `None` if the client is not connected and cannot connect, or if an unexpected error occurs.
 
 #### `subscribe(topic: str, qos: int = 0, callback: callable | None = None) -> bool`
 
