@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-05
+
 ### Fixed
 
 - `disconnect()` logged "Receive error, closing the connection" with
