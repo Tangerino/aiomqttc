@@ -798,11 +798,21 @@ class MQTTProtocol:
         self._pending_pubacks = {}
         self._pending_order = []  # pids of _pending_pubacks, oldest first
         self._puback_events = {}  # pid -> Event set when its PUBACK arrives
-        self._ack_timeout_sec = 5  # seconds
         # self._retry_task = asyncio.create_task(self._retry_pubacks_loop()) # TODO: Re-evaluate retry task
 
     def _log(self, msg, level=0):
         _say(self.client, msg, level)
+
+    # How long a QoS 1 publish waits for its PUBACK, in seconds. It lives on
+    # the client (``ack_timeout``); this name is kept for code that set it
+    # here before it was a parameter.
+    @property
+    def _ack_timeout_sec(self):
+        return self.client.ack_timeout
+
+    @_ack_timeout_sec.setter
+    def _ack_timeout_sec(self, seconds):
+        self.client.ack_timeout = seconds
 
     async def connect(
         self,
@@ -1595,6 +1605,7 @@ class MQTTClient:
         resolver=None,
         max_pending: int = 16,
         logger=None,
+        ack_timeout=5,
     ):
         """
         Initializes the MQTTClient.
@@ -1629,7 +1640,12 @@ class MQTTClient:
                 the lines are printed with one. Errors and disconnections
                 always go out; routine events need ``verbose >= 1`` and
                 per-message lines ``verbose == 2``.
+            ack_timeout: Seconds a QoS 1 ``publish()`` waits for its PUBACK
+                before it returns ``False``.
         """
+        if not ack_timeout > 0:
+            raise ValueError("ack_timeout must be greater than 0")
+        self.ack_timeout = ack_timeout
         self.logger = logger
         if not isinstance(max_pending, int) or max_pending < 0:
             raise ValueError("max_pending must be an integer, 0 or greater")

@@ -15,6 +15,7 @@ class _FakeClient:
     verbose = 0
     clean_session = True
     max_pending = 16
+    ack_timeout = 5
     on_message = None
     on_ping = None
     last_rx = 0
@@ -857,3 +858,37 @@ async def test_a_confirmed_subscription_is_a_routine_line():
         p.client.subscriptions["a/b"] = {"pid": 1, "qos": 0, "confirmed": False}
         assert_equal(await p.handle_packet(), True)
         assert_equal(lines, expected)
+
+
+# --- how long a QoS 1 publish waits [issue 22] -----------------------------
+
+
+def test_client_takes_ack_timeout_and_refuses_a_bad_one():
+    assert_equal(aiomqttc.MQTTClient(client_id="cid").ack_timeout, 5)
+    assert_equal(aiomqttc.MQTTClient(client_id="cid", ack_timeout=15).ack_timeout, 15)
+    for bad in (0, -1):
+        refused = False
+        try:
+            aiomqttc.MQTTClient(client_id="cid", ack_timeout=bad)
+        except ValueError:
+            refused = True
+        assert_true(refused)
+
+
+async def test_ack_timeout_is_how_long_publish_waits_for_the_puback():
+    client = aiomqttc.MQTTClient(client_id="cid", ack_timeout=0.05)
+    p = client.protocol
+    p.stream = _OpenStream()
+    p._send_packet = _noop
+    t0 = aiomqttc.ticks_ms()
+    with _QuietLog():
+        assert_equal(await p.publish("a", b"1", 1), False)
+    waited = aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0)
+    assert_true(40 <= waited < 1000)
+
+
+def test_the_old_private_name_still_reaches_the_timeout():
+    client = aiomqttc.MQTTClient(client_id="cid")
+    client.protocol._ack_timeout_sec = 15
+    assert_equal(client.ack_timeout, 15)
+    assert_equal(client.protocol._ack_timeout_sec, 15)
