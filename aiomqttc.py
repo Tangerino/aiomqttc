@@ -15,7 +15,7 @@ except ImportError:
 
 console = Console()
 
-__version__ = "1.0.11"
+__version__ = "1.1.0"
 
 # MicroPython has no TimeoutError or ConnectionError built in. Without these
 # names, ``except TimeoutError:`` raises NameError as soon as any exception
