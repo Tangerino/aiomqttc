@@ -34,6 +34,10 @@ MQTTClient(
     resolver=None,
     max_pending: int = 16,
     logger=None,
+    ack_timeout=5,
+    ping_interval=None,
+    silence_timeout=None,
+    local_addr=None,
 )
 ```
 
@@ -71,6 +75,18 @@ MQTTClient(
     client produces, without a timestamp. Use it to route the lines to the
     application's own log or to drop them. Default: `None`, the lines are printed
     with a timestamp.
+*   `ack_timeout` (number): Seconds a QoS 1 `publish()` waits for its PUBACK before
+    it returns `False`. Also the default wait of `subscribe()` and `unsubscribe()`
+    with `wait=True`. Default: `5`.
+*   `ping_interval` (number | None): Seconds between PINGREQs. Keep it below
+    `keepalive`, or the broker closes the connection. Default: `None`, which is
+    `keepalive / 2`.
+*   `silence_timeout` (number | None): Seconds without receiving anything after
+    which the connection is taken as dead and closed. Default: `None`, which is
+    `keepalive * 1.5`. The keep-alive loop checks once a second.
+*   `local_addr` (str | None): Local IP address to connect from, for a device with
+    more than one network interface up. The socket is bound to it before it
+    connects. Default: `None`, the system chooses.
 
 ### Methods
 
@@ -99,25 +115,30 @@ Publishes a message to a given topic.
 *   **Returns:**
     *   (bool | None): `True` if the message was successfully sent (for QoS 0) or acknowledged (for QoS 1). `False` if PUBACK was not received in time for QoS 1, or the connection was lost while waiting for it. With `clean_session=False` such a message is kept (the newest `max_pending`, 16 by default) and sent again by the client itself, with the DUP flag, on the next successful connection; publishing it again from the application would deliver it twice. `None` if the client is not connected and cannot connect, or if an unexpected error occurs.
 
-#### `subscribe(topic: str, qos: int = 0, callback: callable | None = None) -> bool`
+#### `subscribe(topic: str, qos: int = 0, wait: bool = False, timeout=None) -> bool | None`
 
-Subscribes to a topic.
+Subscribes to a topic. Messages arrive in `on_message`.
 
 *   **Parameters:**
     *   `topic` (str): The topic filter to subscribe to.
     *   `qos` (int): The requested Quality of Service level. Default: `0`.
-    *   `callback` (callable | None): Optional callback to be invoked when a message arrives on this topic. Signature: `def callback(topic, payload, retain)` or `async def callback(topic, payload, retain)`.
+    *   `wait` (bool): Wait for the broker's answer (SUBACK). Default: `False`.
+    *   `timeout` (number | None): Seconds to wait for it. Default: `None`, which is `ack_timeout`.
 *   **Returns:**
-    *   (bool): `True` if the subscribe request was successfully sent and acknowledged (SUBACK) with a matching QoS, `False` otherwise.
+    *   With `wait=True`: `True` if the broker granted the subscription; `False` if it refused it, the connection ended or the timeout passed.
+    *   With `wait=False`: `None`, as soon as the request is sent. The answer shows up later in `client.subscriptions[topic]` (`confirmed` or `refused`).
 
-#### `unsubscribe(topic: str) -> bool`
+#### `unsubscribe(topic: str, wait: bool = False, timeout=None) -> bool | None`
 
 Unsubscribes from a topic.
 
 *   **Parameters:**
     *   `topic` (str): The topic filter to unsubscribe from.
+    *   `wait` (bool): Wait for the broker's answer (UNSUBACK). Default: `False`.
+    *   `timeout` (number | None): Seconds to wait for it. Default: `None`, which is `ack_timeout`.
 *   **Returns:**
-    *   (bool): `True` if the unsubscribe request was successfully sent and acknowledged (UNSUBACK), `False` otherwise.
+    *   With `wait=True`: `True` if the broker answered; `False` if the connection ended or the timeout passed.
+    *   With `wait=False`: `None`, as soon as the request is sent.
 
 #### `get_last_error() -> str | None`
 

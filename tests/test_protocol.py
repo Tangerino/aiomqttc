@@ -16,6 +16,7 @@ class _FakeClient:
     clean_session = True
     max_pending = 16
     ack_timeout = 5
+    local_addr = None
     on_message = None
     on_ping = None
     last_rx = 0
@@ -973,3 +974,68 @@ async def test_unsubscribe_wait_is_true_when_the_broker_answers():
     ok = await _with_answer(client, client.unsubscribe("a/b", wait=True, timeout=1))
     assert_equal(ok, True)
     assert_true("a/b" not in client.subscriptions)
+
+
+# --- keep-alive timing [issue 25] ------------------------------------------
+
+
+def test_keep_alive_times_default_to_fractions_of_keepalive():
+    client = aiomqttc.MQTTClient(client_id="cid", keepalive=240)
+    assert_equal(client._ping_after_ms(), 120_000)
+    assert_equal(client._dead_after_ms(), 360_000)
+
+
+def test_keep_alive_times_can_be_chosen():
+    client = aiomqttc.MQTTClient(
+        client_id="cid", keepalive=240, ping_interval=60, silence_timeout=240
+    )
+    assert_equal(client._ping_after_ms(), 60_000)
+    assert_equal(client._dead_after_ms(), 240_000)
+    for bad in ({"ping_interval": 0}, {"silence_timeout": -1}):
+        refused = False
+        try:
+            aiomqttc.MQTTClient(client_id="cid", **bad)
+        except ValueError:
+            refused = True
+        assert_true(refused)
+
+
+async def _keep_alive_once(client, silent_ms):
+    """Runs the keep-alive loop once, ``silent_ms`` after the last packet."""
+    seen = []
+
+    async def ping():
+        seen.append("ping")
+
+    async def handle_disconnect(return_code=None):
+        seen.append("closed")
+        client.connected = False
+
+    client.protocol.ping = ping
+    client.handle_disconnect = handle_disconnect
+    client.connected = True
+    now = aiomqttc.ticks_ms()
+    client.last_rx = client.last_ping = aiomqttc.ticks_add(now, -silent_ms)
+
+    async def stop_soon():
+        await asyncio.sleep(0.05)
+        client.connected = False
+
+    with _QuietLog():
+        await asyncio.gather(client._keep_alive(), stop_soon())
+    return seen
+
+
+async def test_ping_interval_and_silence_timeout_drive_the_keep_alive():
+    def client(**times):
+        return aiomqttc.MQTTClient(client_id="cid", keepalive=240, **times)
+
+    # 70 s of silence: nothing by default, a ping with ping_interval=60.
+    assert_equal(await _keep_alive_once(client(), 70_000), [])
+    assert_equal(await _keep_alive_once(client(ping_interval=60), 70_000), ["ping"])
+    # 250 s: a ping by default, the connection closed with silence_timeout=240.
+    assert_equal(await _keep_alive_once(client(), 250_000), ["ping"])
+    assert_equal(
+        await _keep_alive_once(client(silence_timeout=240), 250_000),
+        ["ping", "closed"],
+    )

@@ -221,6 +221,11 @@ def generate_client_id():
     return f"esp32_{binascii.hexlify(rnd.to_bytes(4, 'big')).decode()}"
 
 
+def _writable(sock):
+    """MicroPython only: waits until the socket can be written to."""
+    yield asyncio.core._io_queue.queue_write(sock)
+
+
 class StreamConnection:
     """
     Manages an asynchronous network stream connection.
@@ -274,6 +279,7 @@ class StreamConnection:
         self._ssl = False
         self._timeout = None
         self._resolver = None
+        self._local_addr = None
         self._logger = None  # callable(message); log() when None
         self._read_lock = asyncio.Lock()
         # One packet at a time. MicroPython's Stream keeps what the socket did
@@ -292,6 +298,7 @@ class StreamConnection:
         debug: bool = False,
         resolver=None,
         logger=None,
+        local_addr=None,
     ) -> "StreamConnection":
         """
         Opens a new stream connection.
@@ -319,6 +326,7 @@ class StreamConnection:
         self._ssl = ssl
         self._timeout = timeout
         self._resolver = resolver
+        self._local_addr = local_addr
         await self._connect()
         return self
 
@@ -338,6 +346,8 @@ class StreamConnection:
 
     async def _open(self):
         """Resolves the host if a resolver was given, then connects."""
+        if self._local_addr:
+            return await self._open_from(self._local_addr)
         if self._resolver is None:
             return await asyncio.open_connection(self._host, self._port, ssl=self._ssl)
         address = await self._resolve()
@@ -347,6 +357,50 @@ class StreamConnection:
                 address, self._port, ssl=self._ssl, server_hostname=self._host
             )
         return await asyncio.open_connection(address, self._port)
+
+    async def _open_from(self, local_addr):
+        """Connects from a chosen local address (bind before connect)."""
+        address = await self._resolve() if self._resolver else self._host
+        name = self._host if self._ssl else None
+        if not self.platform == self.MP:
+            return await asyncio.open_connection(
+                address,
+                self._port,
+                ssl=self._ssl or None,
+                server_hostname=name,
+                local_addr=(local_addr, 0),
+            )
+        # MicroPython's open_connection cannot bind. This is what it does,
+        # with the bind added.
+        import socket
+        from errno import EINPROGRESS
+
+        ai = socket.getaddrinfo(address, self._port, 0, socket.SOCK_STREAM)[0]
+        s = socket.socket(ai[0], ai[1], ai[2])
+        try:
+            s.bind(socket.getaddrinfo(local_addr, 0)[0][-1])
+            s.setblocking(False)
+            try:
+                s.connect(ai[-1])
+            except OSError as er:
+                if er.errno != EINPROGRESS:
+                    raise
+            if self._ssl:
+                context = self._ssl
+                if context is True:
+                    import ssl
+
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                s = context.wrap_socket(
+                    s, server_hostname=name, do_handshake_on_connect=False
+                )
+                s.setblocking(False)
+            stream = asyncio.StreamReader(s)
+            await _writable(s)
+        except BaseException:
+            s.close()
+            raise
+        return stream, stream
 
     async def _connect(self):
         """Establishes the network connection."""
@@ -875,6 +929,7 @@ class MQTTProtocol:
                 debug=self.client.verbose >= 2,
                 resolver=resolver,
                 logger=self._log,
+                local_addr=self.client.local_addr,
             )
 
             packet = self._build_connect_packet(
@@ -1639,6 +1694,9 @@ class MQTTClient:
         max_pending: int = 16,
         logger=None,
         ack_timeout=5,
+        ping_interval=None,
+        silence_timeout=None,
+        local_addr=None,
     ):
         """
         Initializes the MQTTClient.
@@ -1675,10 +1733,28 @@ class MQTTClient:
                 per-message lines ``verbose == 2``.
             ack_timeout: Seconds a QoS 1 ``publish()`` waits for its PUBACK
                 before it returns ``False``.
+            ping_interval: Seconds between PINGREQs. None is ``keepalive / 2``.
+                Keep it below ``keepalive``, or the broker closes the
+                connection.
+            silence_timeout: Seconds without receiving anything after which
+                the connection is taken as dead and closed. None is
+                ``keepalive * 1.5``.
+            local_addr: Local IP address to connect from, for a device with
+                more than one network interface up. None lets the system
+                choose.
         """
         if not ack_timeout > 0:
             raise ValueError("ack_timeout must be greater than 0")
+        for name, value in (
+            ("ping_interval", ping_interval),
+            ("silence_timeout", silence_timeout),
+        ):
+            if value is not None and not value > 0:
+                raise ValueError(name + " must be greater than 0")
         self.ack_timeout = ack_timeout
+        self.ping_interval = ping_interval
+        self.silence_timeout = silence_timeout
+        self.local_addr = local_addr
         self.logger = logger
         if not isinstance(max_pending, int) or max_pending < 0:
             raise ValueError("max_pending must be an integer, 0 or greater")
@@ -1912,12 +1988,22 @@ class MQTTClient:
     def get_last_error(self):
         return self.protocol.get_error_message(self._last_error_code)
 
+    def _ping_after_ms(self):
+        if self.ping_interval is None:
+            return self.keepalive * 500
+        return self.ping_interval * 1000
+
+    def _dead_after_ms(self):
+        if self.silence_timeout is None:
+            return self.keepalive * 1500
+        return self.silence_timeout * 1000
+
     async def _keep_alive(self):
         self._log("Starting keep-alive loop", 1)
         while self.connected:
             now = ticks_ms()
             elapsed = ticks_diff(now, self.last_ping)
-            if elapsed >= self.keepalive * 1000 / 2:
+            if elapsed >= self._ping_after_ms():
                 try:
                     await self.protocol.ping()
                     self.last_ping = now
@@ -1929,7 +2015,7 @@ class MQTTClient:
                     await self.handle_disconnect()
                     break
 
-            if ticks_diff(now, self.last_rx) > self.keepalive * 1000 * 1.5:
+            if ticks_diff(now, self.last_rx) > self._dead_after_ms():
                 self._log("Server timeout, closing the connection")
                 await self.handle_disconnect()
                 break
