@@ -12,6 +12,15 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- `disconnect()` logged "Receive error, closing the connection" with
+  `verbose=0` (and "connection closed by the broker" on CPython, an `EBADF`
+  error on MicroPython). A disconnection the application asked for is no
+  longer logged as an error.
+- `on_message` received the internal protocol object as its first argument.
+  It now receives the client, as documented.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added

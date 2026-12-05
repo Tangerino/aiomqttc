@@ -1220,7 +1220,8 @@ class MQTTProtocol:
         """
         try:
             if not self.stream or self.stream.at_eof():
-                self._log("handle_packet: Stream is closed or at EOF.")
+                if self.client.connected:
+                    self._log("handle_packet: Stream is closed or at EOF.")
                 return False  # Indicate connection issue
 
             # This can raise TimeoutError
@@ -1229,7 +1230,9 @@ class MQTTProtocol:
                 if self.stream.at_eof():
                     # Reads wait for data, so nothing read means the broker
                     # closed the connection: say so now, not a pause later.
-                    self._log("handle_packet: connection closed by the broker.")
+                    # After disconnect() it is this side that closed it.
+                    if self.client.connected:
+                        self._log("handle_packet: connection closed by the broker.")
                     return False
                 await asyncio.sleep(0.05)
                 return True
@@ -1283,7 +1286,9 @@ class MQTTProtocol:
 
                 if self.client.on_message:
                     self.client.stats.receive(len(msg_payload))
-                    await self.client.on_message(self, topic, msg_payload, retain)
+                    await self.client.on_message(
+                        self.client, topic, msg_payload, retain
+                    )
 
             elif packet_type == self.PUBACK:
                 if len(payload) >= 2:
@@ -1333,6 +1338,9 @@ class MQTTProtocol:
             return False
 
         except Exception as e:
+            if not self.client.connected:
+                # disconnect() closed the stream under the read: not an error.
+                return False
             console.print_exception()
             self._log(f"Unhandled exception in handle_packet: {e}")
             return False
@@ -2032,6 +2040,8 @@ class MQTTClient:
             try:
                 ok = await self.protocol.handle_packet()
                 if not ok:
+                    if not self.connected:
+                        break
                     self._log("Receive error, closing the connection")
                     await self.handle_disconnect()
                     break

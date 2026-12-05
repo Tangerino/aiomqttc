@@ -17,6 +17,7 @@ class _FakeClient:
     max_pending = 16
     ack_timeout = 5
     local_addr = None
+    connected = True
     on_message = None
     on_ping = None
     last_rx = 0
@@ -1039,3 +1040,27 @@ async def test_ping_interval_and_silence_timeout_drive_the_keep_alive():
         await _keep_alive_once(client(silence_timeout=240), 250_000),
         ["ping", "closed"],
     )
+
+
+# --- a requested disconnect is not an error --------------------------------
+
+
+async def test_a_closed_stream_after_disconnect_is_not_logged():
+    # Same input as a broker closing the connection, but the client asked.
+    p, lines = _logging_proto(0, b"")
+    p.client.connected = False
+    assert_equal(await p.handle_packet(), False)
+    assert_equal(lines, [])
+
+
+async def test_on_message_receives_the_client():
+    seen = []
+
+    async def on_message(client, topic, payload, retain):
+        seen.append(client)
+
+    # PUBLISH, QoS 0, topic "a", payload "x".
+    p, _ = _logging_proto(0, b"\x30\x04\x00\x01ax")
+    p.client.on_message = on_message
+    assert_equal(await p.handle_packet(), True)
+    assert_true(seen[0] is p.client)
