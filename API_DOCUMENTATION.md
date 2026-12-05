@@ -31,6 +31,7 @@ MQTTClient(
     will_message: str | bytes | None = None,
     will_qos: int = 0,
     will_retain: bool = False,
+    resolver=None,
 )
 ```
 
@@ -52,6 +53,11 @@ MQTTClient(
 *   `will_message` (str | bytes | None): Last will message.
 *   `will_qos` (int): QoS for the last will message. Default: `0`.
 *   `will_retain` (bool): Retain flag for the last will message. Default: `False`.
+*   `resolver` (coroutine function | None): `resolver(host, port)`, called on every
+    connection to resolve the server name instead of the blocking lookup of
+    `asyncio.open_connection`. It returns the address as a string, or a list in the
+    shape of `socket.getaddrinfo`. With `ssl=True` the name is still used for the
+    certificate and SNI. Default: `None`.
 
 ### Methods
 
@@ -208,7 +214,7 @@ Manages an asynchronous network stream connection. This class provides methods f
 
 ### Key Public Methods
 
-#### `classmethod async open(host: str, port: int, ssl: bool = False, timeout: float = None, is_micropython: bool = False, debug: bool = False) -> StreamConnection`
+#### `classmethod async open(host: str, port: int, ssl: bool = False, timeout: float = None, is_micropython: bool = False, debug: bool = False, resolver=None) -> StreamConnection`
 Opens a new stream connection.
 
 *   **Parameters:**
@@ -218,6 +224,7 @@ Opens a new stream connection.
     *   `timeout` (float | None): Optional timeout in seconds for the connection attempt.
     *   `is_micropython` (bool): `True` if running on MicroPython.
     *   `debug` (bool): If `True`, enables debug logging.
+    *   `resolver` (coroutine function | None): resolves `host`; see `MQTTClient`.
 *   **Returns:**
     *   (StreamConnection): An instance of `StreamConnection`.
 *   **Raises:**
