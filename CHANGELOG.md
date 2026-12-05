@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-12-05
+
 ### Added
 
 - With `clean_session=False`, QoS 1 messages that were never acknowledged are
