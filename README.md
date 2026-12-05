@@ -206,7 +206,7 @@ MQTTClient Class
 ```python
 MQTTClient(client_id=None, server=None, port=1883, user=None,
            password=None, keepalive=60, ssl=False, ssl_params=None,
-           verbose=0)
+           verbose=0, resolver=None)
 ```
 ### Parameters
 - client_id: Unique client identifier (auto-generated if not provided)
@@ -218,6 +218,30 @@ MQTTClient(client_id=None, server=None, port=1883, user=None,
 - ssl: Enable SSL/TLS connection (default: False)
 - ssl_params: SSL parameters as dictionary
 - verbose: Logging verbosity (0-2)
+- resolver: Optional coroutine function that resolves the broker name (see below)
+
+### Non-blocking DNS (optional)
+
+On MicroPython, `asyncio.open_connection` looks the broker name up with a
+blocking `socket.getaddrinfo`: every task stops until the answer comes, or
+until the lookup times out. To avoid that, pass a `resolver`, a coroutine
+function `resolver(host, port)` that returns the address as a string or a
+list in the shape of `socket.getaddrinfo`. It is called on every connection
+and reconnection.
+
+aiomqttc does not ship a resolver. One that fits is
+[aiodns](https://github.com/vshymanskyy/aiodns) by Volodymyr Shymanskyy:
+
+```python
+import aiodns
+from aiomqttc import MQTTClient
+
+client = MQTTClient(server="broker.example.com", resolver=aiodns.getaddrinfo)
+```
+
+With `ssl=True` the certificate and SNI are still checked against the name.
+Without `resolver` nothing changes. On CPython it is not needed: asyncio
+already resolves names without blocking the loop.
 
 ### Methods
 - async connect(timeout_sec=10): Connect to the MQTT broker

@@ -12,6 +12,19 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Added
+
+- `MQTTClient(resolver=...)`: an optional coroutine function that resolves the
+  broker name, so that a DNS lookup does not stop the event loop on
+  MicroPython. For example `resolver=aiodns.getaddrinfo`, with
+  [aiodns](https://github.com/vshymanskyy/aiodns). Without it nothing changes.
+
+### Fixed
+
+- On a MicroPython port without `machine.RTC`, such as the unix port, every
+  log line raised `AttributeError`, so `connect()` failed before it started.
+  The time now comes from the system clock there.
+
 ## [1.0.9] - 2026-12-05
 
 ### Added

@@ -105,18 +105,12 @@ class RTC:
         """
         if _IS_MICROPYTHON:
             rtc = hal_rtc()
-            return rtc.datetime()
+            if rtc is not None:
+                return rtc.datetime()
+        # No RTC (CPython, or a MicroPython port without one): the system clock.
+        # Fields by position: MicroPython's gmtime() gives a plain tuple.
         utc = gmtime()
-        return (
-            utc.tm_year,
-            utc.tm_mon,
-            utc.tm_mday,
-            utc.tm_wday,
-            utc.tm_hour,
-            utc.tm_min,
-            utc.tm_sec,
-            0,
-        )
+        return (utc[0], utc[1], utc[2], utc[6], utc[3], utc[4], utc[5], 0)
 
 
 class Datetime:
@@ -266,6 +260,7 @@ class StreamConnection:
         self._port = None
         self._ssl = False
         self._timeout = None
+        self._resolver = None
         self._read_lock = asyncio.Lock()
 
     @classmethod
@@ -277,6 +272,7 @@ class StreamConnection:
         timeout: float = None,
         is_micropython: bool = False,
         debug: bool = False,
+        resolver=None,
     ) -> "StreamConnection":
         """
         Opens a new stream connection.
@@ -288,6 +284,8 @@ class StreamConnection:
             timeout: Optional timeout in seconds for the connection attempt.
             is_micropython: True if running on MicroPython.
             debug: If True, enables debug logging.
+            resolver: Optional coroutine function ``resolver(host, port)`` that
+                turns the host name into an address. See ``MQTTClient``.
 
         Returns:
             An instance of StreamConnection.
@@ -300,21 +298,42 @@ class StreamConnection:
         self._port = port
         self._ssl = ssl
         self._timeout = timeout
+        self._resolver = resolver
         await self._connect()
         return self
+
+    async def _resolve(self):
+        """Asks the resolver for the address of the host. Returns a string."""
+        found = await self._resolver(self._host, self._port)
+        if isinstance(found, str):
+            return found
+        # The shape of getaddrinfo: [(family, type, proto, canonname, sockaddr)]
+        address = found[0][-1][0]
+        if not isinstance(address, str):
+            raise ValueError("resolver gave an address that is not text")
+        return address
+
+    async def _open(self):
+        """Resolves the host if a resolver was given, then connects."""
+        if self._resolver is None:
+            return await asyncio.open_connection(self._host, self._port, ssl=self._ssl)
+        address = await self._resolve()
+        if self._ssl:
+            # The certificate and SNI belong to the name, not to the address.
+            return await asyncio.open_connection(
+                address, self._port, ssl=self._ssl, server_hostname=self._host
+            )
+        return await asyncio.open_connection(address, self._port)
 
     async def _connect(self):
         """Establishes the network connection."""
         try:
             if self._timeout:
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self._host, self._port, ssl=self._ssl),
-                    timeout=self._timeout,
+                    self._open(), timeout=self._timeout
                 )
             else:
-                reader, writer = await asyncio.open_connection(
-                    self._host, self._port, ssl=self._ssl
-                )
+                reader, writer = await self._open()
             self.reader = reader
             self.writer = writer
             self._eof = False
@@ -728,6 +747,7 @@ class MQTTProtocol:
         will_message: str = None,
         will_qos: int = 0,
         will_retain: bool = False,
+        resolver=None,
     ) -> dict:
         """
         Establishes a connection to the MQTT broker.
@@ -747,6 +767,7 @@ class MQTTProtocol:
             will_message: The payload for the "last will" message (optional).
             will_qos: The QoS level for the "last will" message.
             will_retain: If True, the "last will" message is retained.
+            resolver: Optional coroutine function that resolves the host name.
 
         Returns:
             A dictionary with 'success': True and 'session_present': bool on success,
@@ -765,6 +786,7 @@ class MQTTProtocol:
                 timeout=timeout_sec,
                 is_micropython=_IS_MICROPYTHON,
                 debug=self.verbose == 2,
+                resolver=resolver,
             )
 
             packet = self._build_connect_packet(
@@ -1423,6 +1445,7 @@ class MQTTClient:
         will_message=None,
         will_qos: int = 0,
         will_retain: bool = False,
+        resolver=None,
     ):
         """
         Initializes the MQTTClient.
@@ -1443,6 +1466,12 @@ class MQTTClient:
             will_message: Last will message.
             will_qos: QoS for the last will message.
             will_retain: Retain flag for the last will message.
+            resolver: Optional coroutine function ``resolver(host, port)``
+                used to resolve the server name on every connection, instead
+                of the blocking lookup of ``asyncio.open_connection``. It
+                returns the address as a string, or a list in the shape of
+                ``socket.getaddrinfo``. Useful on MicroPython, where the
+                built-in lookup stops the event loop while it waits.
         """
         self.client_id = (
             client_id if client_id and len(client_id) >= 2 else generate_client_id()
@@ -1454,6 +1483,7 @@ class MQTTClient:
         self.keepalive = keepalive
         self.ssl = ssl
         self.ssl_params = ssl_params or {}
+        self.resolver = resolver
         self.verbose = verbose
 
         self.connected = False
@@ -1527,6 +1557,7 @@ class MQTTClient:
                     self.will_message,
                     self.will_qos,
                     self.will_retain,
+                    self.resolver,
                 ),
                 timeout=timeout_sec + 1,  # Outer timeout slightly larger
             )

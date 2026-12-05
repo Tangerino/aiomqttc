@@ -448,3 +448,118 @@ async def test_handle_packet_reports_a_closed_connection_at_once():
         ok = await p.handle_packet()
     assert_equal(ok, False)
     assert_true(aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0) < 40)
+
+
+# --- resolving the server name ----------------------------------------------
+
+
+class _FakeOpen:
+    """Stands in for asyncio.open_connection and records how it was called."""
+
+    def __init__(self):
+        self.calls = []
+        self._real = asyncio.open_connection
+
+    def __enter__(self):
+        asyncio.open_connection = self._open
+        return self
+
+    def __exit__(self, *exc):
+        asyncio.open_connection = self._real
+
+    async def _open(self, host, port, **kwargs):
+        self.calls.append((host, port, kwargs))
+        return _FakeReader(b""), None
+
+
+def _resolver(answer, seen):
+    async def resolve(host, port):
+        seen.append((host, port))
+        return answer
+
+    return resolve
+
+
+async def test_without_a_resolver_the_name_goes_to_open_connection():
+    with _FakeOpen() as opened:
+        await aiomqttc.StreamConnection.open("broker.test", 1883)
+    assert_equal(opened.calls, [("broker.test", 1883, {"ssl": False})])
+
+
+async def test_resolver_gives_the_address_to_connect_to():
+    seen = []
+    with _FakeOpen() as opened:
+        await aiomqttc.StreamConnection.open(
+            "broker.test", 1883, resolver=_resolver("10.0.0.7", seen)
+        )
+    assert_equal(seen, [("broker.test", 1883)])
+    assert_equal(opened.calls, [("10.0.0.7", 1883, {})])
+
+
+async def test_resolver_may_answer_in_the_shape_of_getaddrinfo():
+    answer = [(2, 1, 6, "", ("10.0.0.8", 1883)), (2, 1, 6, "", ("10.0.0.9", 1883))]
+    with _FakeOpen() as opened:
+        await aiomqttc.StreamConnection.open(
+            "broker.test", 1883, resolver=_resolver(answer, [])
+        )
+    assert_equal(opened.calls[0][0], "10.0.0.8")
+
+
+async def test_resolver_with_tls_keeps_the_name_for_the_certificate():
+    with _FakeOpen() as opened:
+        await aiomqttc.StreamConnection.open(
+            "broker.test", 8883, ssl=True, resolver=_resolver("10.0.0.7", [])
+        )
+    assert_equal(
+        opened.calls,
+        [("10.0.0.7", 8883, {"ssl": True, "server_hostname": "broker.test"})],
+    )
+
+
+async def test_resolver_is_asked_again_on_every_connection():
+    seen = []
+    with _FakeOpen():
+        stream = await aiomqttc.StreamConnection.open(
+            "broker.test", 1883, resolver=_resolver("10.0.0.7", seen)
+        )
+        await stream._connect()
+    assert_equal(len(seen), 2)
+
+
+async def test_resolver_that_fails_fails_the_connection():
+    async def broken(host, port):
+        raise OSError("no answer")
+
+    failed = False
+    with _FakeOpen() as opened:
+        try:
+            await aiomqttc.StreamConnection.open("broker.test", 1883, resolver=broken)
+        except ValueError:
+            failed = True
+    assert_true(failed)
+    assert_equal(opened.calls, [])
+
+
+async def test_resolver_answer_that_is_not_text_fails_the_connection():
+    # The unix port of MicroPython packs the address into a bytearray.
+    answer = [(2, 1, 6, None, bytearray(b"\x10\x02\x07\x5b\x7f\x00\x00\x01"))]
+    failed = False
+    with _FakeOpen():
+        try:
+            await aiomqttc.StreamConnection.open(
+                "broker.test", 1883, resolver=_resolver(answer, [])
+            )
+        except ValueError:
+            failed = True
+    assert_true(failed)
+
+
+async def test_client_hands_its_resolver_to_the_connection():
+    seen = []
+    client = aiomqttc.MQTTClient(
+        client_id="cid", server="broker.test", resolver=_resolver("10.0.0.7", seen)
+    )
+    with _FakeOpen() as opened, _QuietLog():
+        await client.connect(timeout_sec=1)  # the fake stream is at EOF: no CONNACK
+    assert_equal(seen[0], ("broker.test", 1883))
+    assert_equal(opened.calls[0][0], "10.0.0.7")
