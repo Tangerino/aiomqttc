@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+## [1.0.10] - 2026-12-05
+
 ### Added
 
 - `MQTTClient(resolver=...)`: an optional coroutine function that resolves the
