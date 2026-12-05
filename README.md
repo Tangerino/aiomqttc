@@ -11,7 +11,7 @@ Tested with version 1.2.1:
 | MicroPython 1.29.0, unix port | yes | yes |
 | MicroPython 1.29.0, ESP32-P4 over Wi-Fi | yes | yes |
 
-Earlier versions were also run on an ESP32-P4 with MicroPython 1.27.0 and on
+Earlier code was also run on an ESP32-P4 with MicroPython 1.27.0 and on
 the unix port of MicroPython 1.26.0. See [CONFORMANCE.md](CONFORMANCE.md) for
 the conformance matrix.
 
@@ -261,7 +261,7 @@ def to_my_log(message):
 client = MQTTClient(server="broker.example.com", verbose=1, logger=to_my_log)
 ```
 
-Versions before 1.1.0 printed the routine and per-message lines whatever
+Versions before 1.2.1 printed the routine and per-message lines whatever
 `verbose` was. Pass `verbose=1` to see the routine lines again.
 
 ### Non-blocking DNS (optional)
