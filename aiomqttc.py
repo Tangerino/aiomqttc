@@ -726,7 +726,6 @@ class MQTTProtocol:
         self.stream: StreamConnection = None
         self._pending_pubacks = {}
         self._pending_order = []  # pids of _pending_pubacks, oldest first
-        self._max_pending = 16  # unacknowledged QoS 1 messages kept to re-send
         self._puback_events = {}  # pid -> Event set when its PUBACK arrives
         self._ack_timeout_sec = 5  # seconds
         # self._retry_task = asyncio.create_task(self._retry_pubacks_loop()) # TODO: Re-evaluate retry task
@@ -920,14 +919,14 @@ class MQTTProtocol:
 
         With a persistent session (clean_session=False) the message stays, to
         be sent again when the client reconnects [MQTT-4.4.0-1]. Only the
-        newest ``_max_pending`` are kept, so a broker that never answers
+        newest ``client.max_pending`` are kept, so a broker that never answers
         cannot exhaust the memory of a small device. With a clean session
         there is nothing to resume, and the message is dropped.
         """
         if self.client.clean_session:
             self._forget(pid)
             return
-        while len(self._pending_order) > self._max_pending:
+        while len(self._pending_order) > self.client.max_pending:
             oldest = self._pending_order[0]
             log(f"Too many unacknowledged messages, dropping PID {oldest}")
             self._forget(oldest)
@@ -1446,6 +1445,7 @@ class MQTTClient:
         will_qos: int = 0,
         will_retain: bool = False,
         resolver=None,
+        max_pending: int = 16,
     ):
         """
         Initializes the MQTTClient.
@@ -1472,7 +1472,13 @@ class MQTTClient:
                 returns the address as a string, or a list in the shape of
                 ``socket.getaddrinfo``. Useful on MicroPython, where the
                 built-in lookup stops the event loop while it waits.
+            max_pending: With ``clean_session=False``, how many unacknowledged
+                QoS 1 messages are kept to be sent again on reconnection. When
+                there are more, the oldest are dropped. 0 keeps none.
         """
+        if not isinstance(max_pending, int) or max_pending < 0:
+            raise ValueError("max_pending must be an integer, 0 or greater")
+        self.max_pending = max_pending
         self.client_id = (
             client_id if client_id and len(client_id) >= 2 else generate_client_id()
         )

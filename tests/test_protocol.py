@@ -14,6 +14,7 @@ class _FakeClient:
 
     verbose = 0
     clean_session = True
+    max_pending = 16
     on_message = None
     on_ping = None
     last_rx = 0
@@ -312,10 +313,56 @@ async def test_persistent_session_keeps_only_the_newest_unacknowledged():
     p.client.clean_session = False
     p.stream = _OpenStream()
     p._send_packet = _noop
-    p._max_pending = 2
+    p.client.max_pending = 2
     for i in range(4):
         await _publish_unacknowledged(p, "a", bytes([i]))
     assert_equal(p._pending_order, [3, 4])
+
+
+async def test_persistent_session_keeps_sixteen_unless_told_otherwise():
+    p = _proto()
+    p.client.clean_session = False
+    p.stream = _OpenStream()
+    p._send_packet = _noop
+    for i in range(20):
+        await _publish_unacknowledged(p, "a", bytes([i]))
+    assert_equal(p._pending_order, list(range(5, 21)))
+
+
+async def test_max_pending_zero_keeps_nothing_to_send_again():
+    p = _proto()
+    p.client.clean_session = False
+    p.client.max_pending = 0
+    p.stream = _OpenStream()
+    p._send_packet = sent = _Sent()
+    await _publish_unacknowledged(p, "a", b"1")
+    del sent.packets[:]
+    with _QuietLog():
+        await p.resume_session()
+    assert_equal(sent.packets, [])
+
+
+def test_client_takes_max_pending_and_refuses_a_bad_one():
+    assert_equal(aiomqttc.MQTTClient(client_id="cid").max_pending, 16)
+    client = aiomqttc.MQTTClient(client_id="cid", max_pending=3)
+    assert_equal(client.max_pending, 3)
+    for bad in (-1, 2.5, "4", None):
+        refused = False
+        try:
+            aiomqttc.MQTTClient(client_id="cid", max_pending=bad)
+        except ValueError:
+            refused = True
+        assert_true(refused)
+
+
+async def test_client_max_pending_reaches_the_resend_queue():
+    client = aiomqttc.MQTTClient(client_id="cid", clean_session=False, max_pending=1)
+    p = client.protocol
+    p.stream = _OpenStream()
+    p._send_packet = _noop
+    for i in range(3):
+        await _publish_unacknowledged(p, "a", bytes([i]))
+    assert_equal(p._pending_order, [3])
 
 
 def test_packet_id_skips_ids_waiting_for_a_puback():
