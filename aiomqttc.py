@@ -798,6 +798,10 @@ class MQTTProtocol:
         self._pending_pubacks = {}
         self._pending_order = []  # pids of _pending_pubacks, oldest first
         self._puback_events = {}  # pid -> Event set when its PUBACK arrives
+        # pid -> [Event, result]: a subscribe() or unsubscribe() waiting for
+        # its SUBACK or UNSUBACK. The result is True, False (refused) or None
+        # (the connection closed first).
+        self._ack_waiters = {}
         # self._retry_task = asyncio.create_task(self._retry_pubacks_loop()) # TODO: Re-evaluate retry task
 
     def _log(self, msg, level=0):
@@ -1256,13 +1260,14 @@ class MQTTProtocol:
                                 sub["granted_qos"] = granted_qos
                                 self._log(f"Subscription to {topic} confirmed", 1)
                             break
+                    self._answer(pid, not granted_qos & 0x80)
 
             elif packet_type == self.UNSUBACK:
                 if len(payload) >= 2:
                     pid = struct.unpack("!H", payload[:2])[0]
                     if self.client.verbose >= 2:
                         self._log(f"UNSUBACK received for PID {pid}", 2)
-                    # Aqui você pode remover do dict se quiser
+                    self._answer(pid, True)
 
         except TimeoutError:
             self._log("Packet read timeout")
@@ -1493,6 +1498,32 @@ class MQTTProtocol:
             else None
         )
 
+    def _answer(self, pid, result):
+        """Hands a SUBACK or UNSUBACK to whoever is waiting for it."""
+        waiter = self._ack_waiters.get(pid)
+        if waiter:
+            waiter[1] = result
+            waiter[0].set()
+
+    async def wait_answer(self, pid, send, timeout):
+        """Sends a packet and waits for the answer that carries ``pid``.
+
+        ``send`` is the coroutine that sends it. Returns True when the broker
+        accepts, and False when it refuses, the connection closes first or
+        ``timeout`` seconds pass. The receive loop must be running: it is
+        what reads the answer.
+        """
+        waiter = [asyncio.Event(), None]
+        self._ack_waiters[pid] = waiter
+        try:
+            await send
+            await asyncio.wait_for(waiter[0].wait(), timeout)
+            return waiter[1] is True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._ack_waiters.pop(pid, None)
+
     async def close(self):
         if self.stream:
             await self.stream.close()
@@ -1501,6 +1532,8 @@ class MQTTProtocol:
         # waiting for a PUBACK instead of leaving them to time out.
         for acked in self._puback_events.values():
             acked.set()
+        for waiter in self._ack_waiters.values():
+            waiter[0].set()
 
     async def _retry_pubacks_loop(self):
         RETRY_INTERVAL = 2_000  # ms
@@ -1816,7 +1849,22 @@ class MQTTClient:
             await self.handle_disconnect()
             return None
 
-    async def subscribe(self, topic, qos=0):
+    async def subscribe(self, topic, qos=0, wait=False, timeout=None):
+        """
+        Subscribes to a topic.
+
+        Args:
+            topic: The topic filter.
+            qos: The QoS asked for (0 or 1).
+            wait: If True, wait for the broker's answer (SUBACK).
+            timeout: Seconds to wait for it; ``ack_timeout`` when None.
+
+        Returns:
+            With ``wait``: True if the broker granted the subscription, False
+            if it refused it, the connection ended or the timeout passed.
+            Without ``wait``: None, as soon as the request is sent; the
+            answer shows up later in ``client.subscriptions[topic]``.
+        """
         pid = self.protocol._get_packet_id()
         packet = bytearray()
         packet.extend(struct.pack("!H", pid))
@@ -1824,10 +1872,26 @@ class MQTTClient:
         packet.append(qos)
 
         self.subscriptions[topic] = {"pid": pid, "qos": qos, "confirmed": False}
-        await self.protocol._send_packet(self.protocol.SUBSCRIBE | 0x02, packet)
+        send = self.protocol._send_packet(self.protocol.SUBSCRIBE | 0x02, packet)
         self._log(f"Subscribe request sent for topic {topic} with PID {pid}", 1)
+        if not wait:
+            await send
+            return None
+        return await self.protocol.wait_answer(pid, send, timeout or self.ack_timeout)
 
-    async def unsubscribe(self, topic):
+    async def unsubscribe(self, topic, wait=False, timeout=None):
+        """
+        Unsubscribes from a topic.
+
+        Args:
+            topic: The topic filter.
+            wait: If True, wait for the broker's answer (UNSUBACK).
+            timeout: Seconds to wait for it; ``ack_timeout`` when None.
+
+        Returns:
+            With ``wait``: True if the broker answered, False if the
+            connection ended or the timeout passed. Without ``wait``: None.
+        """
         if not self.connected:
             if not await self.connect():
                 raise Exception("Not connected")
@@ -1837,9 +1901,13 @@ class MQTTClient:
         packet.extend(struct.pack("!H", pid))
         packet.extend(self.protocol._encode_string(topic))
 
-        await self.protocol._send_packet(self.protocol.UNSUBSCRIBE | 0x02, packet)
+        send = self.protocol._send_packet(self.protocol.UNSUBSCRIBE | 0x02, packet)
         self.subscriptions.pop(topic, None)
         self._log(f"Unsubscribe request sent for topic {topic} with PID {pid}", 1)
+        if not wait:
+            await send
+            return None
+        return await self.protocol.wait_answer(pid, send, timeout or self.ack_timeout)
 
     def get_last_error(self):
         return self.protocol.get_error_message(self._last_error_code)

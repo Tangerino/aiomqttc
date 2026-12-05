@@ -892,3 +892,84 @@ def test_the_old_private_name_still_reaches_the_timeout():
     client.protocol._ack_timeout_sec = 15
     assert_equal(client.ack_timeout, 15)
     assert_equal(client.protocol._ack_timeout_sec, 15)
+
+
+# --- subscribe() that waits for the answer [issue 23] ----------------------
+
+
+def _waiting_client(answer=b""):
+    """A client whose next packet from the broker is ``answer``."""
+    client = aiomqttc.MQTTClient(client_id="cid", ack_timeout=0.05)
+    client.connected = True
+    p = client.protocol
+    p._send_packet = _noop
+    p.stream = aiomqttc.StreamConnection(_FakeReader(answer), None, False)
+    return client
+
+
+async def _answer_soon(client):
+    await asyncio.sleep(0.01)
+    with _QuietLog():
+        await client.protocol.handle_packet()
+
+
+async def _with_answer(client, request):
+    result, _ = await asyncio.gather(request, _answer_soon(client))
+    return result
+
+
+async def test_subscribe_returns_at_once_unless_asked_to_wait():
+    client = _waiting_client()
+    assert_is_none(await client.subscribe("a/b", 1))
+    assert_equal(client.subscriptions["a/b"]["confirmed"], False)
+
+
+async def test_subscribe_wait_is_true_when_the_broker_grants():
+    client = _waiting_client(b"\x90\x03\x00\x01\x01")
+    ok = await _with_answer(client, client.subscribe("a/b", 1, wait=True, timeout=1))
+    assert_equal(ok, True)
+    assert_equal(client.subscriptions["a/b"]["confirmed"], True)
+
+
+async def test_subscribe_wait_is_false_when_the_broker_refuses():
+    client = _waiting_client(b"\x90\x03\x00\x01\x80")
+    ok = await _with_answer(client, client.subscribe("a/b", 1, wait=True, timeout=1))
+    assert_equal(ok, False)
+    assert_equal(client.subscriptions["a/b"].get("refused"), True)
+
+
+async def test_subscribe_wait_is_false_after_the_timeout():
+    client = _waiting_client()
+    t0 = aiomqttc.ticks_ms()
+    assert_equal(await client.subscribe("a/b", 1, wait=True), False)
+    waited = aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0)
+    assert_true(40 <= waited < 1000)  # ack_timeout, 0.05 s here
+
+
+async def test_subscribe_wait_is_false_at_once_when_the_connection_closes():
+    client = _waiting_client()
+
+    async def close_soon():
+        await asyncio.sleep(0.01)
+        await client.protocol.close()
+
+    t0 = aiomqttc.ticks_ms()
+    ok, _ = await asyncio.gather(
+        client.subscribe("a/b", 1, wait=True, timeout=5), close_soon()
+    )
+    assert_equal(ok, False)
+    assert_true(aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0) < 1000)
+
+
+async def test_an_answer_to_another_request_does_not_end_the_wait():
+    client = _waiting_client(b"\x90\x03\x00\x63\x00")  # SUBACK for pid 99
+    ok = await _with_answer(client, client.subscribe("a/b", 1, wait=True))
+    assert_equal(ok, False)
+
+
+async def test_unsubscribe_wait_is_true_when_the_broker_answers():
+    client = _waiting_client(b"\xb0\x02\x00\x01")
+    client.subscriptions["a/b"] = {"pid": 9, "qos": 0, "confirmed": True}
+    ok = await _with_answer(client, client.unsubscribe("a/b", wait=True, timeout=1))
+    assert_equal(ok, True)
+    assert_true("a/b" not in client.subscriptions)
