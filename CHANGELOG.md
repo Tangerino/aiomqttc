@@ -12,6 +12,12 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Added
+
+- `MQTTClient(max_pending=16)`: how many unacknowledged QoS 1 messages a
+  persistent session keeps to send again on reconnection. It was fixed at 16.
+  `0` keeps none.
+
 ## [1.0.10] - 2026-12-05
 
 ### Added
