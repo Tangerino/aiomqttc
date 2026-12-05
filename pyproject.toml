@@ -68,6 +68,12 @@ ignore = [
 ]
 extend-select = ["I", "UP", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+# The conformance suite formats with ``%``: its client half also runs on
+# MicroPython boards, where that is the cheapest way to build a string.
+"tests/conformance/*" = ["UP031"]
+"run_conformance.py" = ["UP031"]
+
 [tool.ruff.format]
 quote-style = "preserve"
 line-ending = "auto"

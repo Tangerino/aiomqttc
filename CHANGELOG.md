@@ -12,8 +12,53 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Added
+
+- With `clean_session=False`, QoS 1 messages that were never acknowledged are
+  sent again when the client reconnects, with the DUP flag and their original
+  packet identifiers, as MQTT 3.1.1 requires ([MQTT-4.4.0-1]). The newest 16
+  are kept. `publish()` still returns `False` for them; do not publish them
+  again from the application, or they are delivered twice. With the default
+  `clean_session=True` nothing changes.
+- `run_conformance.py` and `tests/conformance/`: a scripted broker that checks
+  every packet a client sends against the normative statements of MQTT 3.1.1
+  and times it, on CPython, MicroPython and boards.
+- `run_conformance.py --interop HOST PORT`: interoperability scenarios against
+  a real broker (round trips, wildcards, retained, will, offline queue, Keep
+  Alive, session takeover), with the same timing.
+- Conformance adapters for `umqtt.simple` and `umqtt.robust` (micropython-lib),
+  so the same scenarios run against them: `--client umqtt.simple`.
+
+- A subscription the broker refuses (SUBACK 0x80) is no longer marked as
+  confirmed: its entry in `client.subscriptions` gets `"refused": True`. A
+  confirmed one also gets `"granted_qos"`, which may be lower than requested.
+
+### Changed
+
+- A packet the broker is not allowed to send now closes the connection, as
+  MQTT 3.1.1 requires: an unknown packet type, reserved flags changed, a
+  PUBLISH with both QoS bits set, or a topic that is not a valid string (it
+  contains U+0000, a surrogate or ill-formed UTF-8). They used to be ignored
+  or delivered.
+- When the connection is lost, or the broker stops answering PINGREQ, the
+  client now closes the socket, calls `on_disconnect` and, if configured,
+  reconnects. It used to only mark itself as disconnected and leave the
+  socket and a background task behind.
+- A QoS 1 `publish()` waiting for its PUBACK returns `False` as soon as the
+  connection is lost, instead of after the 5 s timeout.
+- A QoS 1 `publish()` now returns as soon as its PUBACK arrives. It used to
+  look for the acknowledgement every 100 ms, so each QoS 1 message took at
+  least that long, about 10 messages per second at most.
+- Incoming data is read from the socket in chunks of up to 512 bytes instead
+  of three reads per packet. On an ESP32-P4 over Wi-Fi this took inbound
+  QoS 1 from 230 to 710 messages per second.
+- A connection closed by the broker is noticed at once; it used to take an
+  extra 50 ms.
+
 ### Fixed
 
+- A packet cut short by a lost connection was handed to the application as a
+  shorter message. It is now discarded.
 - On MicroPython, error paths raised `NameError`: the module used the builtins
   `TimeoutError` and `ConnectionError`, which MicroPython does not have. A
   timeout while reading a packet, or sending while disconnected, now behaves as

@@ -17,6 +17,7 @@ import sys
 from tests import (
     _framework,
     test_config,
+    test_conformance,
     test_helpers,
     test_protocol,
     test_stats,
@@ -27,6 +28,9 @@ MODULES = [
     test_protocol,
     test_helpers,
     test_config,
+    # Last: it runs the whole MQTT conformance suite, about half a minute on
+    # CPython (some scenarios wait on real Keep Alive time). No-op elsewhere.
+    test_conformance,
 ]
 
 
