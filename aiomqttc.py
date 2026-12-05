@@ -262,6 +262,10 @@ class StreamConnection:
         self._timeout = None
         self._resolver = None
         self._read_lock = asyncio.Lock()
+        # One packet at a time. MicroPython's Stream keeps what the socket did
+        # not take in a buffer shared by every writer; two tasks draining it
+        # at once send those bytes twice.
+        self._write_lock = asyncio.Lock()
 
     @classmethod
     async def open(
@@ -366,25 +370,28 @@ class StreamConnection:
             ValueError: If the write operation fails after all retries.
         """
         attempt = 0
-        while True:
-            try:
-                if self._debug:
-                    print(f"Writing {len(data)} bytes")
-                if self.platform == self.MP:
-                    await self.writer.awrite(data)  # type: ignore[attr-defined]
-                else:
-                    self.writer.write(data)
-                    await asyncio.wait_for(
-                        self.writer.drain(), timeout or self._timeout
-                    )
-                return
-            except Exception as e:
-                if attempt >= retries:
-                    raise ValueError(f"Write failed after {attempt + 1} attempts: {e}")
-                attempt += 1
-                if self._debug:
-                    print(f"Write failed, retrying ({attempt}/{retries})...")
-                await self.reconnect()
+        async with self._write_lock:
+            while True:
+                try:
+                    if self._debug:
+                        print(f"Writing {len(data)} bytes")
+                    if self.platform == self.MP:
+                        await self.writer.awrite(data)  # type: ignore[attr-defined]
+                    else:
+                        self.writer.write(data)
+                        await asyncio.wait_for(
+                            self.writer.drain(), timeout or self._timeout
+                        )
+                    return
+                except Exception as e:
+                    if attempt >= retries:
+                        raise ValueError(
+                            f"Write failed after {attempt + 1} attempts: {e}"
+                        )
+                    attempt += 1
+                    if self._debug:
+                        print(f"Write failed, retrying ({attempt}/{retries})...")
+                    await self.reconnect()
 
     async def read(self, n: int = -1) -> bytes:
         """

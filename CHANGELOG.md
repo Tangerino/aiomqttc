@@ -12,6 +12,15 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- On MicroPython, two tasks writing at the same time could put the same bytes
+  on the wire twice when the socket took only part of a packet: a publish
+  while a PUBACK or a PINGREQ was going out, with a large payload or a slow
+  link. The broker saw a malformed packet and closed the connection. Writes
+  are now serialized, one packet at a time
+  ([#17](https://github.com/Tangerino/aiomqttc/issues/17)).
+
 ## [1.0.11] - 2026-12-05
 
 ### Added

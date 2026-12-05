@@ -610,3 +610,59 @@ async def test_client_hands_its_resolver_to_the_connection():
         await client.connect(timeout_sec=1)  # the fake stream is at EOF: no CONNACK
     assert_equal(seen[0], ("broker.test", 1883))
     assert_equal(opened.calls[0][0], "10.0.0.7")
+
+
+# --- writing to the socket --------------------------------------------------
+
+
+class _PartialWriter:
+    """Writes as MicroPython's asyncio Stream does: write(), then drain().
+
+    The socket takes at most ``take`` bytes at a time; what is left waits in
+    ``out_buf`` and drain() sends it, yielding to the scheduler in between.
+    """
+
+    def __init__(self, take):
+        self.take = take
+        self.wire = bytearray()
+        self.out_buf = b""
+
+    def _socket_write(self, buf):
+        n = min(len(buf), self.take)
+        self.wire.extend(bytes(buf[:n]))
+        return n
+
+    async def awrite(self, buf):
+        if not self.out_buf:
+            ret = self._socket_write(buf)
+            if ret == len(buf):
+                await asyncio.sleep(0)
+                return
+            buf = buf[ret:]
+        self.out_buf += buf
+        view = memoryview(self.out_buf)
+        off = 0
+        while off < len(view):
+            await asyncio.sleep(0)
+            off += self._socket_write(view[off:])
+        self.out_buf = b""
+
+
+async def test_two_tasks_writing_at_once_keep_their_packets_whole():
+    # Without a lock, the rest of the first packet went out twice [issue 17].
+    writer = _PartialWriter(take=4)
+    stream = aiomqttc.StreamConnection(None, writer, True)
+    first, second = b"A" * 10, b"B" * 10
+    await asyncio.gather(stream.write(first), stream.write(second))
+    assert_true(bytes(writer.wire) in (first + second, second + first))
+
+
+async def test_three_tasks_writing_at_once_keep_their_packets_whole():
+    writer = _PartialWriter(take=3)
+    stream = aiomqttc.StreamConnection(None, writer, True)
+    packets = [b"A" * 8, b"B" * 20, b"C" * 5]
+    await asyncio.gather(*[stream.write(p) for p in packets])
+    wire = bytes(writer.wire)
+    assert_equal(len(wire), 33)
+    for p in packets:
+        assert_true(p in wire)
