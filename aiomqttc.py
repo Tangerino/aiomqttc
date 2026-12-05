@@ -167,6 +167,18 @@ def log(msg: str = ""):
     print(s)
 
 
+def _say(owner, msg, level=0):
+    """Hands a line to the owner's logger, if its verbosity asks for it.
+
+    Level 0 is for errors and disconnections and always goes out; 1 is for
+    routine events (connected, subscribed, loops starting and stopping) and
+    2 for per-message lines. Without a logger the line goes to log().
+    """
+    if level > owner.verbose:
+        return
+    (getattr(owner, "logger", None) or log)(msg)
+
+
 def memory_dump(data, offset=0, length=None, header: str = ""):
     if header:
         log(header)
@@ -177,17 +189,17 @@ def memory_dump(data, offset=0, length=None, header: str = ""):
         log(f"{i:04d}: {line}")
 
 
-def dump_array(data, header=None, length=16, force_publish: bool = False):
+def dump_array(data, header=None, length=16, logger=None):
     if data is None:
         return
     try:
-        _dump_array_aux(data, header, length, force_publish)
+        _dump_array_aux(data, header, length, logger or log)
     except Exception as e:
         len_data = len(data) if data else 0
-        log(f"ERROR - dump_array - {data} ({len_data} bytes) - {e}")
+        (logger or log)(f"ERROR - dump_array - {data} ({len_data} bytes) - {e}")
 
 
-def _dump_array_aux(data, header, length):
+def _dump_array_aux(data, header, length, logger):
     if not data:
         return
     s = f"{header} ({len(data)} bytes)" if header is not None else ""
@@ -201,7 +213,7 @@ def _dump_array_aux(data, header, length):
         hex_string = " ".join("%0*x" % (digits, x) for x in chars)
         printable = "".join(f"{(x <= 127 and print_table[x]) or '.'}" for x in chars)
         lines.append("%04d  %-*s  %s\n" % (c, length * 3, hex_string, printable))
-    log(f"{s}\n{''.join(lines)}")
+    logger(f"{s}\n{''.join(lines)}")
 
 
 def generate_client_id():
@@ -255,13 +267,19 @@ class StreamConnection:
         self.platform = self.MP if is_micropython else self.CPYTHON
         self._eof = False
         self._buffer = bytearray()
+        self._pos = 0  # read index into _buffer: what is before it was consumed
         self._debug = debug
         self._host = None
         self._port = None
         self._ssl = False
         self._timeout = None
         self._resolver = None
+        self._logger = None  # callable(message); log() when None
         self._read_lock = asyncio.Lock()
+        # One packet at a time. MicroPython's Stream keeps what the socket did
+        # not take in a buffer shared by every writer; two tasks draining it
+        # at once send those bytes twice.
+        self._write_lock = asyncio.Lock()
 
     @classmethod
     async def open(
@@ -273,6 +291,7 @@ class StreamConnection:
         is_micropython: bool = False,
         debug: bool = False,
         resolver=None,
+        logger=None,
     ) -> "StreamConnection":
         """
         Opens a new stream connection.
@@ -294,6 +313,7 @@ class StreamConnection:
             ValueError: If the connection fails.
         """
         self = cls(None, None, is_micropython, debug)
+        self._logger = logger
         self._host = host
         self._port = port
         self._ssl = ssl
@@ -301,6 +321,9 @@ class StreamConnection:
         self._resolver = resolver
         await self._connect()
         return self
+
+    def _log(self, msg, level=0):
+        (self._logger or log)(msg)
 
     async def _resolve(self):
         """Asks the resolver for the address of the host. Returns a string."""
@@ -349,7 +372,7 @@ class StreamConnection:
         """
         await self.close()
         if self._debug:
-            print(f"Reconnecting in {delay}s...")
+            self._log(f"Reconnecting in {delay}s...")
         await asyncio.sleep(delay)
         await self._connect()
 
@@ -366,25 +389,28 @@ class StreamConnection:
             ValueError: If the write operation fails after all retries.
         """
         attempt = 0
-        while True:
-            try:
-                if self._debug:
-                    print(f"Writing {len(data)} bytes")
-                if self.platform == self.MP:
-                    await self.writer.awrite(data)  # type: ignore[attr-defined]
-                else:
-                    self.writer.write(data)
-                    await asyncio.wait_for(
-                        self.writer.drain(), timeout or self._timeout
-                    )
-                return
-            except Exception as e:
-                if attempt >= retries:
-                    raise ValueError(f"Write failed after {attempt + 1} attempts: {e}")
-                attempt += 1
-                if self._debug:
-                    print(f"Write failed, retrying ({attempt}/{retries})...")
-                await self.reconnect()
+        async with self._write_lock:
+            while True:
+                try:
+                    if self._debug:
+                        self._log(f"Writing {len(data)} bytes")
+                    if self.platform == self.MP:
+                        await self.writer.awrite(data)  # type: ignore[attr-defined]
+                    else:
+                        self.writer.write(data)
+                        await asyncio.wait_for(
+                            self.writer.drain(), timeout or self._timeout
+                        )
+                    return
+                except Exception as e:
+                    if attempt >= retries:
+                        raise ValueError(
+                            f"Write failed after {attempt + 1} attempts: {e}"
+                        )
+                    attempt += 1
+                    if self._debug:
+                        self._log(f"Write failed, retrying ({attempt}/{retries})...")
+                    await self.reconnect()
 
     async def read(self, n: int = -1) -> bytes:
         """
@@ -416,6 +442,7 @@ class StreamConnection:
 
     async def read_until(self, delimiter: bytes, max_bytes=1024):
         """Read until delimiter or max_bytes is reached."""
+        self._compact()
         while delimiter not in self._buffer and len(self._buffer) < max_bytes:
             chunk = await self.read(64)
             if not chunk:
@@ -433,26 +460,70 @@ class StreamConnection:
             return bytes(result)
 
     _CHUNK = 512  # bytes asked of the socket at a time, at least
+    _MAX_PARTS = 32  # pieces of a large body kept before they are joined
 
     def at_eof(self) -> bool:
         return self._eof
 
+    def _compact(self):
+        """Drops the consumed part of the buffer."""
+        if self._pos:
+            self._buffer = self._buffer[self._pos :]
+            self._pos = 0
+
+    def _take(self, size: int) -> bytes:
+        """Returns up to size buffered bytes and moves the read index on.
+
+        One copy, of the bytes returned. The buffer itself is not sliced:
+        the fixed header is read a byte at a time, and slicing would copy
+        everything else that is waiting on each of those reads.
+        """
+        end = min(self._pos + size, len(self._buffer))
+        out = bytes(memoryview(self._buffer)[self._pos : end])
+        if end == len(self._buffer):
+            self._buffer = bytearray()
+            self._pos = 0
+        else:
+            self._pos = end
+        return out
+
     async def buffered_read(self, size: int):
-        while len(self._buffer) < size:
-            # Ask for more than is missing: whatever else has arrived comes in
-            # the same read and waits in the buffer. Each read is a round
-            # through the scheduler, and a packet would otherwise take three.
-            chunk = await self.read(max(size - len(self._buffer), self._CHUNK))
+        """Reads size bytes; fewer only if the connection ended first."""
+        have = len(self._buffer) - self._pos
+        if have >= size:
+            return self._take(size)
+        if size <= self._CHUNK:
+            while len(self._buffer) - self._pos < size:
+                # Ask for more than is missing: whatever else has arrived
+                # comes in the same read and waits in the buffer. Each read is
+                # a round through the scheduler, and a packet would otherwise
+                # take three.
+                missing = size - (len(self._buffer) - self._pos)
+                chunk = await self.read(max(missing, self._CHUNK))
+                if not chunk:
+                    break
+                self._compact()
+                self._buffer.extend(chunk)
+            return self._take(size)
+        # A large body does not go through the buffer: that would copy it in
+        # and copy it out again. Take what is buffered, read the rest in
+        # pieces of exactly what is missing, and join them once.
+        parts = [self._take(have)] if have else []
+        while have < size:
+            chunk = await self.read(size - have)
             if not chunk:
                 break
-            self._buffer.extend(chunk)
-        result = self._buffer[:size]
-        self._buffer = self._buffer[size:]
-        return bytes(result)
+            parts.append(chunk)
+            have += len(chunk)
+            if len(parts) >= self._MAX_PARTS:
+                # A socket that hands out crumbs: do not let the list grow
+                # to thousands of tiny objects.
+                parts = [b"".join(parts)]
+        return parts[0] if len(parts) == 1 else b"".join(parts)
 
     async def close(self):
         if self._debug:
-            print("Closing connection")
+            self._log("Closing connection")
         if self.writer:
             try:
                 if self.platform == self.MP:
@@ -463,7 +534,7 @@ class StreamConnection:
             except Exception as e:
                 # Closing a connection the network already tore down.
                 if self._debug:
-                    print(f"Error closing connection: {e}")
+                    self._log(f"Error closing connection: {e}")
 
     async def __aenter__(self):
         return self
@@ -730,6 +801,9 @@ class MQTTProtocol:
         self._ack_timeout_sec = 5  # seconds
         # self._retry_task = asyncio.create_task(self._retry_pubacks_loop()) # TODO: Re-evaluate retry task
 
+    def _log(self, msg, level=0):
+        _say(self.client, msg, level)
+
     async def connect(
         self,
         server: str,
@@ -784,8 +858,9 @@ class MQTTProtocol:
                 ssl=ssl,
                 timeout=timeout_sec,
                 is_micropython=_IS_MICROPYTHON,
-                debug=self.verbose == 2,
+                debug=self.client.verbose >= 2,
                 resolver=resolver,
+                logger=self._log,
             )
 
             packet = self._build_connect_packet(
@@ -813,15 +888,15 @@ class MQTTProtocol:
                 msg = self.CONNACK_CODES.get(
                     return_code, f"Unknown error: {return_code}"
                 )
-                log(f"CONNACK error: {msg} (code {return_code})")
+                self._log(f"CONNACK error: {msg} (code {return_code})")
                 return False
 
-            log(f"Connected (session_present={session_present})")
+            self._log(f"Connected (session_present={session_present})", 1)
             return {"success": True, "session_present": session_present}
 
         except Exception as e:
             # console.print_exception(show_locals=True)
-            log(f"MQTTProtocol:connect. Connection error: {e}")
+            self._log(f"MQTTProtocol:connect. Connection error: {e}")
             if self.stream:
                 await self.stream.close()
             raise
@@ -832,7 +907,7 @@ class MQTTProtocol:
             try:
                 await self._send_packet(self.DISCONNECT, b"")
             except Exception as e:
-                log(f"MQTTProtocol:disconnect error sending packet: {e}")
+                self._log(f"MQTTProtocol:disconnect error sending packet: {e}")
             finally:
                 await self.stream.close()
         elif (
@@ -862,8 +937,9 @@ class MQTTProtocol:
             bool: True if the message was acknowledged (for QoS 1) or sent (QoS 0),
                   False if the PUBACK was not received in time (QoS 1 only).
         """
-        packet = bytearray()
-        packet.extend(self._encode_string(topic))
+        # Topic and packet identifier; the message goes separately, see
+        # _send_packet.
+        packet = bytearray(self._encode_string(topic))
 
         if qos > 0:
             pid = pid or self._get_packet_id()
@@ -879,14 +955,13 @@ class MQTTProtocol:
             self._pending_order.append(pid)
         else:
             pid = 0
-        packet.extend(message)
 
         flags = qos << 1
         if retain:
             flags |= 1
 
         if qos != 1:
-            await self._send_packet(self.PUBLISH | flags, packet)
+            await self._send_packet(self.PUBLISH | flags, packet, message)
             return True
 
         # The receive loop sets the event when the PUBACK arrives, so the
@@ -894,16 +969,16 @@ class MQTTProtocol:
         acked = asyncio.Event()
         self._puback_events[pid] = acked
         try:
-            await self._send_packet(self.PUBLISH | flags, packet)
+            await self._send_packet(self.PUBLISH | flags, packet, message)
             await asyncio.wait_for(acked.wait(), self._ack_timeout_sec)
             if pid in self._pending_pubacks:
                 # Woken by close(): the connection went away, not a PUBACK.
-                log(f"Connection lost waiting for PUBACK for PID {pid}")
+                self._log(f"Connection lost waiting for PUBACK for PID {pid}")
                 self._unacknowledged(pid)
                 return False
             return True
         except asyncio.TimeoutError:
-            log(f"Timeout waiting for PUBACK for PID {pid}")
+            self._log(f"Timeout waiting for PUBACK for PID {pid}")
             self._unacknowledged(pid)
             return False
         finally:
@@ -928,7 +1003,7 @@ class MQTTProtocol:
             return
         while len(self._pending_order) > self.client.max_pending:
             oldest = self._pending_order[0]
-            log(f"Too many unacknowledged messages, dropping PID {oldest}")
+            self._log(f"Too many unacknowledged messages, dropping PID {oldest}")
             self._forget(oldest)
 
     async def resume_session(self):
@@ -945,7 +1020,7 @@ class MQTTProtocol:
             return
         for pid in list(self._pending_order):
             ts, topic, message, qos, retain, _dup = self._pending_pubacks[pid]
-            log(f"Sending again QoS 1 message PID {pid}")
+            self._log(f"Sending again QoS 1 message PID {pid}", 1)
             await self._resend_qos1(pid, topic, message, qos, retain, dup=True)
             self._pending_pubacks[pid] = (ts, topic, message, qos, retain, True)
 
@@ -976,41 +1051,41 @@ class MQTTProtocol:
         try:
             resp = await asyncio.wait_for(self._read_packet(), timeout=timeout_sec)
         except asyncio.TimeoutError:  # Use asyncio.TimeoutError for CPython
-            log("SUBACK timeout")
+            self._log("SUBACK timeout")
             return None
         except TimeoutError:  # MicroPython specific timeout
-            log("SUBACK timeout (micropython)")
+            self._log("SUBACK timeout (micropython)")
             return None
 
         if not resp:
-            log("No response received after SUBSCRIBE")
+            self._log("No response received after SUBSCRIBE")
             return None
 
         packet_type, payload = resp
 
         if packet_type != self.SUBACK:
-            log(f"Expected SUBACK (0x90) but received {hex(packet_type)}")
+            self._log(f"Expected SUBACK (0x90) but received {hex(packet_type)}")
             return None
 
         if len(payload) < 3:  # PID (2 bytes) + QoS (1 byte)
-            log(f"Invalid SUBACK packet length: {len(payload)}")
+            self._log(f"Invalid SUBACK packet length: {len(payload)}")
             return None
 
         received_pid = (payload[0] << 8) | payload[1]
         granted_qos = payload[2]
 
         if received_pid != pid:
-            log(f"SUBACK PID mismatch: expected {pid}, got {received_pid}")
+            self._log(f"SUBACK PID mismatch: expected {pid}, got {received_pid}")
             return None
 
         # 0x80 indicates failure, see MQTT v3.1.1 spec 3.9.3
         if granted_qos & 0x80 or granted_qos != qos:
-            log(
+            self._log(
                 f"Subscription failed or QoS mismatch: requested {qos}, granted {granted_qos}"
             )
             return None
 
-        log(f"Subscribed to {topic} with QoS {granted_qos}")
+        self._log(f"Subscribed to {topic} with QoS {granted_qos}", 1)
         return pid
 
     async def unsubscribe(self, topic: str, timeout_sec: int = 5) -> int | None:
@@ -1032,10 +1107,10 @@ class MQTTProtocol:
         try:
             resp = await asyncio.wait_for(self._read_packet(), timeout=timeout_sec)
         except asyncio.TimeoutError:
-            log(f"UNSUBACK timeout for topic {topic}")
+            self._log(f"UNSUBACK timeout for topic {topic}")
             return None
         except TimeoutError:  # MicroPython specific timeout
-            log(f"UNSUBACK timeout for topic {topic} (micropython)")
+            self._log(f"UNSUBACK timeout for topic {topic} (micropython)")
             return None
 
         if resp and resp[0] == self.UNSUBACK:
@@ -1044,13 +1119,13 @@ class MQTTProtocol:
                 struct.unpack("!H", resp[1][:2])[0] if len(resp[1]) >= 2 else None
             )
             if received_pid == pid:
-                log(f"Unsubscribed from {topic}")
+                self._log(f"Unsubscribed from {topic}", 1)
                 return pid
             else:
-                log(f"UNSUBACK PID mismatch: expected {pid}, got {received_pid}")
+                self._log(f"UNSUBACK PID mismatch: expected {pid}, got {received_pid}")
                 return None
         else:
-            log(f"Unexpected response to UNSUBSCRIBE: {resp}")
+            self._log(f"Unexpected response to UNSUBSCRIBE: {resp}")
             return None
 
     async def ping(self):
@@ -1076,20 +1151,23 @@ class MQTTProtocol:
         """
         try:
             if not self.stream or self.stream.at_eof():
-                log("handle_packet: Stream is closed or at EOF.")
+                self._log("handle_packet: Stream is closed or at EOF.")
                 return False  # Indicate connection issue
 
-            resp = await self._read_packet()  # This can raise TimeoutError
+            # This can raise TimeoutError
+            resp = await self._read_packet(True)
             if not resp:
                 if self.stream.at_eof():
                     # Reads wait for data, so nothing read means the broker
                     # closed the connection: say so now, not a pause later.
-                    log("handle_packet: connection closed by the broker.")
+                    self._log("handle_packet: connection closed by the broker.")
                     return False
                 await asyncio.sleep(0.05)
                 return True
 
-            packet_type, payload = resp
+            packet_type, payload = resp[0], resp[1]
+            # A PUBLISH read in two parts brings its message separately.
+            message = resp[2] if len(resp) > 2 else None
             self.client.last_rx = ticks_ms()
 
             # A packet a broker cannot send, or with reserved flags changed, is
@@ -1125,7 +1203,7 @@ class MQTTProtocol:
                     if qos == 1:
                         await self._send_packet(self.PUBACK, struct.pack("!H", pid))
 
-                msg_payload = payload[offset:]
+                msg_payload = payload[offset:] if message is None else message
 
                 if topic in self.client.subscriptions:
                     cb = self.client.subscriptions[topic]
@@ -1141,7 +1219,8 @@ class MQTTProtocol:
             elif packet_type == self.PUBACK:
                 if len(payload) >= 2:
                     pid = struct.unpack("!H", payload[:2])[0]
-                    log(f"PUBACK received for PID {pid}")
+                    if self.client.verbose >= 2:
+                        self._log(f"PUBACK received for PID {pid}", 2)
                     self._forget(pid)
                     acked = self._puback_events.get(pid)
                     if acked:
@@ -1151,41 +1230,52 @@ class MQTTProtocol:
                 if len(payload) >= 3:
                     pid = struct.unpack("!H", payload[:2])[0]
                     granted_qos = payload[2]
-                    log(f"SUBACK received for PID {pid} with QoS {granted_qos}")
+                    if self.client.verbose >= 2:
+                        self._log(
+                            f"SUBACK received for PID {pid} with QoS {granted_qos}", 2
+                        )
 
                     for topic, sub in self.client.subscriptions.items():
                         if isinstance(sub, dict) and sub.get("pid") == pid:
                             if granted_qos & 0x80:
                                 # 0x80 is the broker refusing the subscription.
                                 sub["refused"] = True
-                                log(f"Subscription to {topic} refused")
+                                self._log(f"Subscription to {topic} refused")
                             else:
                                 sub["confirmed"] = True
                                 sub["granted_qos"] = granted_qos
-                                log(f"Subscription to {topic} confirmed")
+                                self._log(f"Subscription to {topic} confirmed")
                             break
 
             elif packet_type == self.UNSUBACK:
                 if len(payload) >= 2:
                     pid = struct.unpack("!H", payload[:2])[0]
-                    log(f"UNSUBACK received for PID {pid}")
+                    if self.client.verbose >= 2:
+                        self._log(f"UNSUBACK received for PID {pid}", 2)
                     # Aqui você pode remover do dict se quiser
 
         except TimeoutError:
-            log("Packet read timeout")
+            self._log("Packet read timeout")
             return False
 
         except ProtocolViolation as e:
-            log(f"Protocol violation by the broker, closing: {e}")
+            self._log(f"Protocol violation by the broker, closing: {e}")
             return False
 
         except Exception as e:
             console.print_exception()
-            log(f"Unhandled exception in handle_packet: {e}")
+            self._log(f"Unhandled exception in handle_packet: {e}")
             return False
         return True
 
-    async def _read_packet(self):
+    async def _read_packet(self, split: bool = False):
+        """Reads one packet. Returns (packet_type, payload), or None.
+
+        With ``split``, a PUBLISH comes back as (packet_type, head, message):
+        the topic and packet identifier in ``head`` and the message on its
+        own, read straight into the object the application receives instead
+        of being sliced out of the whole payload afterwards.
+        """
         header = await self.stream.buffered_read(1)
         if not header:
             # log("No data received (header), stream might be closed by peer.")
@@ -1200,7 +1290,7 @@ class MQTTProtocol:
         while True:
             byte_data = await self.stream.buffered_read(1)
             if not byte_data:
-                log("No data received (remaining length)")
+                self._log("No data received (remaining length)")
                 return None
 
             byte = byte_data[0]
@@ -1211,29 +1301,81 @@ class MQTTProtocol:
             if multiplier > 128 * 128 * 128:
                 raise ProtocolViolation("remaining length longer than 4 bytes")
 
-        payload = (
-            await self.stream.buffered_read(remaining_length)
-            if remaining_length > 0
-            else b""
-        )
-        if payload is None or len(payload) < remaining_length:
-            # The connection ended inside the packet. What did arrive is not
-            # a packet, so it must not reach the application.
-            log("Connection closed in the middle of a packet")
+        # Only worth it for a large message: for a small one the extra reads
+        # cost more than the copy they save.
+        if (
+            split
+            and packet_type & 0xF0 == self.PUBLISH
+            and remaining_length > StreamConnection._CHUNK
+        ):
+            return await self._read_publish(packet_type, remaining_length)
+
+        payload = await self._read_exactly(remaining_length)
+        if payload is None:
             return None
 
-        if self.verbose == 2:
-            dump_array(payload, header=f"Received packet: {packet_type}")
+        if self.client.verbose >= 2:
+            dump_array(
+                payload,
+                header=f"Received packet: {packet_type}",
+                logger=self._log,
+            )
 
         return packet_type, payload
 
-    async def _send_packet(self, packet_type: int, payload: bytes):
+    async def _read_exactly(self, size: int):
+        """Reads size bytes of a packet; None if the connection ended first."""
+        if size <= 0:
+            return b""
+        data = await self.stream.buffered_read(size)
+        if data is None or len(data) < size:
+            # The connection ended inside the packet. What did arrive is not
+            # a packet, so it must not reach the application.
+            self._log("Connection closed in the middle of a packet")
+            return None
+        return data
+
+    async def _read_publish(self, packet_type: int, remaining_length: int):
+        """Reads a PUBLISH in two parts: (packet_type, head, message)."""
+        head = await self._read_exactly(2)
+        if head is None:
+            return None
+        head_length = 2 + ((head[0] << 8) | head[1])
+        if packet_type & 0x06:
+            head_length += 2  # packet identifier
+        if head_length > remaining_length:
+            raise ProtocolViolation("PUBLISH shorter than its topic")
+        rest = await self._read_exactly(head_length - 2)
+        if rest is None:
+            return None
+        message = await self._read_exactly(remaining_length - head_length)
+        if message is None:
+            return None
+        head += rest
+
+        if self.client.verbose >= 2:
+            dump_array(
+                head,
+                header=f"Received packet: {packet_type}",
+                logger=self._log,
+            )
+            dump_array(message, header="Message", logger=self._log)
+
+        return packet_type, head, message
+
+    async def _send_packet(self, packet_type: int, payload: bytes, tail: bytes = b""):
         """
         Constructs the full MQTT packet (header + payload) and sends it.
+
+        The packet is built in one buffer of its exact size and sent in one
+        write. ``tail`` is copied after ``payload``: PUBLISH passes the
+        message there, so it is copied once, into the packet, and not first
+        into a payload and then into the packet.
 
         Args:
             packet_type: The MQTT packet type (e.g., PUBLISH, SUBSCRIBE).
             payload: The packet-specific payload.
+            tail: More payload, placed after ``payload``.
 
         Raises:
             Exception: If writing to the stream fails.
@@ -1241,23 +1383,30 @@ class MQTTProtocol:
         if not self.stream or not self.stream.writer:
             raise ConnectionError("Cannot send packet, stream is not available.")
 
-        remaining_length = len(payload)
-        remaining_bytes = bytearray()
-        while True:
-            byte = remaining_length % 128
-            remaining_length //= 128
-            if remaining_length > 0:
-                byte |= 0x80  # Set continuation bit
-            remaining_bytes.append(byte)
-            if remaining_length == 0:
-                break
+        head_len = len(payload)
+        body_len = head_len + len(tail)
+        length_bytes = 1
+        n = body_len
+        while n > 127:
+            n >>= 7
+            length_bytes += 1
 
-        packet = bytearray([packet_type]) + remaining_bytes + payload
+        packet = bytearray(1 + length_bytes + body_len)
+        packet[0] = packet_type
+        n = body_len
+        for i in range(1, length_bytes + 1):
+            packet[i] = (n & 0x7F) | (0x80 if n > 127 else 0)
+            n >>= 7
+        start = 1 + length_bytes
+        packet[start : start + head_len] = payload
+        if tail:
+            packet[start + head_len :] = tail
 
-        if self.verbose == 2:
+        if self.client.verbose >= 2:
             dump_array(
                 packet,
-                header=f"Sending packet type: {packet_type:#02x}, len: {len(payload)}",
+                header=f"Sending packet type: {packet_type:#02x}, len: {body_len}",
+                logger=self._log,
             )
 
         await self.stream.write(packet, timeout=self.timeout_sec)
@@ -1352,7 +1501,8 @@ class MQTTProtocol:
                 self._pending_pubacks.items()
             ):
                 if ticks_diff(now, ts) > RETRY_INTERVAL:
-                    log(f"Retrying QoS 1 message PID {pid} (dup={dup})")
+                    if self.client.verbose >= 2:
+                        self._log(f"Retrying QoS 1 message PID {pid} (dup={dup})", 2)
                     try:
                         await self._resend_qos1(
                             pid, topic, message, qos, retain, dup=True
@@ -1366,13 +1516,11 @@ class MQTTProtocol:
                             True,
                         )
                     except Exception as e:
-                        log(f"Retry failed for PID {pid}: {e}")
+                        self._log(f"Retry failed for PID {pid}: {e}")
 
     async def _resend_qos1(self, pid, topic, message, qos, retain, dup=False):
-        packet = bytearray()
-        packet.extend(self._encode_string(topic))
+        packet = bytearray(self._encode_string(topic))
         packet.extend(struct.pack("!H", pid))
-        packet.extend(message)
 
         flags = qos << 1
         if retain:
@@ -1380,7 +1528,7 @@ class MQTTProtocol:
         if dup:
             flags |= 0x08  # DUP flag for resend
 
-        await self._send_packet(self.PUBLISH | flags, packet)
+        await self._send_packet(self.PUBLISH | flags, packet, message)
 
 
 class MQTTClient:
@@ -1446,6 +1594,7 @@ class MQTTClient:
         will_retain: bool = False,
         resolver=None,
         max_pending: int = 16,
+        logger=None,
     ):
         """
         Initializes the MQTTClient.
@@ -1475,7 +1624,13 @@ class MQTTClient:
             max_pending: With ``clean_session=False``, how many unacknowledged
                 QoS 1 messages are kept to be sent again on reconnection. When
                 there are more, the oldest are dropped. 0 keeps none.
+            logger: Optional callable ``logger(message)`` that receives every
+                line the client would print, without a timestamp. By default
+                the lines are printed with one. Errors and disconnections
+                always go out; routine events need ``verbose >= 1`` and
+                per-message lines ``verbose == 2``.
         """
+        self.logger = logger
         if not isinstance(max_pending, int) or max_pending < 0:
             raise ValueError("max_pending must be an integer, 0 or greater")
         self.max_pending = max_pending
@@ -1524,6 +1679,9 @@ class MQTTClient:
         """Returns a string representation of the MQTTClient."""
         return f"MQTTClient(client_id='{self.client_id}', server='{self.server}', port={self.port})"
 
+    def _log(self, msg, level=0):
+        _say(self, msg, level)
+
     async def connect(self, timeout_sec: int = 10) -> bool:
         """
         Connects to the MQTT broker.
@@ -1541,11 +1699,11 @@ class MQTTClient:
         if self.connected:
             return True
         if not self.server:
-            log("MQTTClient:connect error - server address not set.")
+            self._log("MQTTClient:connect error - server address not set.")
             return False
 
         try:
-            log(f"MQTTClient:connect. Connecting to {self.server}:{self.port}")
+            self._log(f"MQTTClient:connect. Connecting to {self.server}:{self.port}", 1)
             self.stats.connect()
             connect_result = await asyncio.wait_for(
                 self.protocol.connect(
@@ -1575,7 +1733,7 @@ class MQTTClient:
                 self._last_error_code = (
                     self.protocol._last_error_code
                 )  # Store error from protocol
-                log(f"MQTTClient:connect failed. Error: {self.get_last_error()}")
+                self._log(f"MQTTClient:connect failed. Error: {self.get_last_error()}")
                 await self.protocol.close()  # Ensure stream is closed
                 return False
 
@@ -1596,10 +1754,10 @@ class MQTTClient:
             return True
 
         except TimeoutError:
-            log("Connection timeout")
+            self._log("Connection timeout")
             await self.handle_disconnect()
         except Exception as e:
-            log(f"Connection failed: {e}")
+            self._log(f"Connection failed: {e}")
             await self.handle_disconnect()
         self.stats.connect_fail()
         return False
@@ -1610,17 +1768,17 @@ class MQTTClient:
             try:
                 await self.protocol.disconnect()
             except Exception as e:
-                log(f"Error disconnecting: {e}")
+                self._log(f"Error disconnecting: {e}")
             finally:
                 try:
                     await self.handle_disconnect()
                 except Exception as e:
-                    log(f"Error in handle_disconnect: {e}")
+                    self._log(f"Error in handle_disconnect: {e}")
 
     async def publish(self, topic, message, qos=1, retain=False):
         if not self.connected:
             if not await self.connect():
-                log("Client not connected, publish skipped")
+                self._log("Client not connected, publish skipped")
                 return False
 
         if isinstance(message, str):
@@ -1631,14 +1789,14 @@ class MQTTClient:
             success = await self.protocol.publish(topic, message, qos, retain)
             elapsed = ticks_diff(ticks_ms(), tt)
             if not success:
-                log(f"Publish failed for topic {topic}. No PUBACK received.")
+                self._log(f"Publish failed for topic {topic}. No PUBACK received.")
                 self.stats.publish(False, elapsed, len(message))
             else:
                 # log(f"Published message to {topic} with PID {pid} in {elapsed}ms")
                 self.stats.publish(True, elapsed, len(message))
             return success
         except Exception as e:
-            log(f"Publish error: {e}")
+            self._log(f"Publish error: {e}")
             await self.handle_disconnect()
             return None
 
@@ -1651,7 +1809,7 @@ class MQTTClient:
 
         self.subscriptions[topic] = {"pid": pid, "qos": qos, "confirmed": False}
         await self.protocol._send_packet(self.protocol.SUBSCRIBE | 0x02, packet)
-        log(f"Subscribe request sent for topic {topic} with PID {pid}")
+        self._log(f"Subscribe request sent for topic {topic} with PID {pid}", 1)
 
     async def unsubscribe(self, topic):
         if not self.connected:
@@ -1665,13 +1823,13 @@ class MQTTClient:
 
         await self.protocol._send_packet(self.protocol.UNSUBSCRIBE | 0x02, packet)
         self.subscriptions.pop(topic, None)
-        log(f"Unsubscribe request sent for topic {topic} with PID {pid}")
+        self._log(f"Unsubscribe request sent for topic {topic} with PID {pid}", 1)
 
     def get_last_error(self):
         return self.protocol.get_error_message(self._last_error_code)
 
     async def _keep_alive(self):
-        log("Starting keep-alive loop")
+        self._log("Starting keep-alive loop", 1)
         while self.connected:
             now = ticks_ms()
             elapsed = ticks_diff(now, self.last_ping)
@@ -1683,40 +1841,40 @@ class MQTTClient:
                         self.stats.ping_sent()
                         await self.on_ping(self, True, 0)
                 except Exception as e:
-                    log(f"Ping error: {e}")
+                    self._log(f"Ping error: {e}")
                     await self.handle_disconnect()
                     break
 
             if ticks_diff(now, self.last_rx) > self.keepalive * 1000 * 1.5:
-                log("Server timeout, closing the connection")
+                self._log("Server timeout, closing the connection")
                 await self.handle_disconnect()
                 break
 
             await asyncio.sleep(1)
-        log("Keep-alive loop stopped")
+        self._log("Keep-alive loop stopped", 1)
 
     def mark_disconnected(self):
         self.connected = False
 
     async def _receive_loop(self):
-        log("Starting receive loop")
+        self._log("Starting receive loop", 1)
         while self.connected:
             try:
                 ok = await self.protocol.handle_packet()
                 if not ok:
-                    log("Receive error, closing the connection")
+                    self._log("Receive error, closing the connection")
                     await self.handle_disconnect()
                     break
             except TimeoutError:
                 if not self.connected:
                     break
-                log("Receive timeout")
+                self._log("Receive timeout", 1)
             except Exception as e:
                 console.print_exception()
-                log(f"Receive error: {type(e)}")
+                self._log(f"Receive error: {type(e)}")
                 await self.handle_disconnect()
                 break
-        log("Receive loop stopped")
+        self._log("Receive loop stopped", 1)
 
     async def handle_disconnect(self, return_code=None):
         was_connected = self.connected
@@ -1743,7 +1901,7 @@ class MQTTClient:
                     except asyncio.CancelledError:
                         pass
                     except Exception as e:
-                        log(f"Error canceling task: {e}")
+                        self._log(f"Error canceling task: {e}")
 
             self._ping_task = None
             self._receive_task = None
@@ -1754,14 +1912,14 @@ class MQTTClient:
                 try:
                     await self.on_disconnect(self, return_code)
                 except Exception as e:
-                    log(f"Error in on_disconnect callback: {e}")
+                    self._log(f"Error in on_disconnect callback: {e}")
 
             if return_code:
-                log(
+                self._log(
                     f"Disconnected from broker: {self.protocol.get_error_message(return_code)}"
                 )
             else:
-                log("Disconnected from broker")
+                self._log("Disconnected from broker")
 
             should_reconnect = was_connected or (
                 return_code and return_code in self.protocol.RECONNECTABLE_ERRORS
@@ -1779,7 +1937,7 @@ class MQTTClient:
             self.reconnect_interval * (2 ** (self.reconnect_attempt - 1)),
             self.max_reconnect_interval,
         )
-        log(f"Reconnecting in {delay}s (attempt {self.reconnect_attempt})")
+        self._log(f"Reconnecting in {delay}s (attempt {self.reconnect_attempt})", 1)
         await asyncio.sleep(delay)
         if not self.connected:
             await self.connect()

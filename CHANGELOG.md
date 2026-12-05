@@ -12,6 +12,54 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Upgrading from 1.0.x
+
+Two changes can affect an existing application. Neither changes the API.
+
+- **The log is quiet by default.** With `verbose=0`, which is the default,
+  only errors and disconnections are logged. If you relied on seeing
+  "Connected", "Subscribed to ..." or the loop messages, pass `verbose=1`.
+  The one line per PUBACK is now `verbose=2` only.
+- **A malformed PUBLISH closes the connection.** A PUBLISH whose topic length
+  is larger than the packet used to be delivered with its topic cut short. A
+  correct broker never sends one.
+
+### Added
+
+- `MQTTClient(logger=...)`: a callable that receives every log line instead
+  of `print`, so an application can route them to its own log or drop them
+  ([#18](https://github.com/Tangerino/aiomqttc/issues/18)).
+
+### Changed
+
+- **Breaking:** `verbose` now controls what is logged. With the default `verbose=0` only
+  errors and disconnections are logged. Routine lines (connected, subscribed,
+  the loops starting and stopping) need `verbose=1`, and the line for each
+  PUBACK, SUBACK and UNSUBACK needs `verbose=2`. They used to be printed
+  always. Set `verbose=1` to get the previous output back, without the
+  per-message lines.
+- A message is copied fewer times on its way out and in
+  ([#19](https://github.com/Tangerino/aiomqttc/issues/19)). A PUBLISH is
+  built in one buffer of its exact size, still sent in one write. Incoming
+  data is read with an index instead of slicing the buffer on every read, and
+  a message larger than 512 bytes is read straight into the object the
+  application receives. On an ESP32-P4, for an 8 kB message, the memory
+  allocated per publish went from 17.1 kB to 9.0 kB, and per message received
+  from 46.5 kB to 22.0 kB.
+- **Breaking:** a PUBLISH whose topic length is larger than the packet now
+  closes the connection. Its topic used to be cut short without an error.
+
+### Fixed
+
+- With `verbose=2` every packet dump failed and logged
+  `ERROR - dump_array` instead of the packet.
+- On MicroPython, two tasks writing at the same time could put the same bytes
+  on the wire twice when the socket took only part of a packet: a publish
+  while a PUBACK or a PINGREQ was going out, with a large payload or a slow
+  link. The broker saw a malformed packet and closed the connection. Writes
+  are now serialized, one packet at a time
+  ([#17](https://github.com/Tangerino/aiomqttc/issues/17)).
+
 ## [1.0.11] - 2026-12-05
 
 ### Added

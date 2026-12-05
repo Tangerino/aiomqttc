@@ -33,6 +33,7 @@ MQTTClient(
     will_retain: bool = False,
     resolver=None,
     max_pending: int = 16,
+    logger=None,
 )
 ```
 
@@ -46,7 +47,9 @@ MQTTClient(
 *   `keepalive` (int): Keep-alive interval in seconds. Default: `60`.
 *   `ssl` (bool): True to use SSL/TLS. Default: `False`.
 *   `ssl_params` (dict | None): SSL parameters (platform-specific).
-*   `verbose` (int): Logging verbosity (0: off, 1: info, 2: debug with packet dumps). Default: `0`.
+*   `verbose` (int): Logging verbosity. `0`: errors and disconnections only. `1`: also routine
+    events (connected, subscribed, the loops starting and stopping). `2`: also one line per
+    message, and packet dumps. Default: `0`. It can be changed on the client at any time.
 *   `stats` (MqttStats | None): An MqttStats instance for collecting statistics.
 *   `clean_session` (bool): MQTT clean session flag. Default: `True`.
     With `False`, QoS 1 messages that were not acknowledged are sent again on reconnection.
@@ -64,6 +67,10 @@ MQTTClient(
     oldest are dropped. Each one stays in memory with its topic and payload, so size
     it to the device. `0` keeps none. Default: `16`. Raises `ValueError` if it is
     not an integer of 0 or more.
+*   `logger` (callable | None): `logger(message)`, called with each log line the
+    client produces, without a timestamp. Use it to route the lines to the
+    application's own log or to drop them. Default: `None`, the lines are printed
+    with a timestamp.
 
 ### Methods
 
