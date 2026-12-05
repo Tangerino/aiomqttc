@@ -155,7 +155,7 @@ async def test_send_without_stream_raises_connection_error():
 
 
 async def test_subscribe_keeps_the_error_of_a_failed_read():
-    async def read_fails():
+    async def read_fails(*args):
         raise OSError(104)
 
     p = _proto()
@@ -172,7 +172,7 @@ async def test_subscribe_keeps_the_error_of_a_failed_read():
 
 
 async def test_handle_packet_returns_false_on_timeout():
-    async def read_times_out():
+    async def read_times_out(*args):
         raise asyncio.TimeoutError
 
     p = _proto()
@@ -187,7 +187,7 @@ async def test_handle_packet_returns_false_on_timeout():
 
 
 async def test_publish_qos1_returns_when_the_puback_arrives():
-    async def read_puback():
+    async def read_puback(*args):
         return MQTTProtocol.PUBACK, bytes([0, 1])
 
     p = _proto()
@@ -252,8 +252,8 @@ class _Sent:
     def __init__(self):
         self.packets = []
 
-    async def __call__(self, packet_type, payload):
-        self.packets.append((packet_type, bytes(payload)))
+    async def __call__(self, packet_type, payload, tail=b""):
+        self.packets.append((packet_type, bytes(payload) + bytes(tail)))
 
 
 async def _publish_unacknowledged(p, topic, message):
@@ -279,7 +279,7 @@ async def test_persistent_session_sends_unacknowledged_again_with_dup():
 
 
 async def test_persistent_session_stops_resending_after_the_puback():
-    async def read_puback():
+    async def read_puback(*args):
         return MQTTProtocol.PUBACK, bytes([0, 1])
 
     p = _proto()
@@ -383,7 +383,7 @@ async def _handle(packet):
     """Feeds one packet to handle_packet; returns (its result, messages)."""
     messages = []
 
-    async def read():
+    async def read(*args):
         return packet
 
     async def on_message(_protocol, topic, payload, _retain):
@@ -429,7 +429,7 @@ async def test_publish_keeps_a_byte_order_mark_in_the_topic():
 
 
 async def _suback(code):
-    async def read():
+    async def read(*args):
         return MQTTProtocol.SUBACK, bytes([0, 7, code])
 
     p = _proto()
@@ -739,3 +739,112 @@ async def test_routine_lines_need_verbose_1():
     assert_equal([x for x in quiet if "Connecting to" in x], [])
     chatty = await _client_lines(1)
     assert_equal(len([x for x in chatty if "Connecting to" in x]), 1)
+
+
+# --- copies of the payload [issue 19] ---------------------------------------
+
+
+class _PieceReader:
+    """Gives out the data in pieces of at most ``piece`` bytes; then EOF."""
+
+    def __init__(self, data, piece):
+        self.data, self.piece = data, piece
+
+    async def read(self, n):
+        n = min(n, self.piece)
+        out, self.data = self.data[:n], self.data[n:]
+        return out
+
+
+def _remaining_length(n):
+    out = bytearray()
+    while True:
+        b, n = n % 128, n // 128
+        out.append(b | 0x80 if n else b)
+        if not n:
+            return bytes(out)
+
+
+def _publish_wire(topic, message, qos=0, pid=7):
+    body = struct.pack("!H", len(topic)) + topic
+    if qos:
+        body += struct.pack("!H", pid)
+    body += message
+    return bytes([0x30 | qos << 1]) + _remaining_length(len(body)) + body
+
+
+async def _deliver(wire, piece):
+    got = []
+
+    async def on_message(client, topic, payload, retain):
+        got.append((topic, payload))
+
+    p = _proto()
+    p.client.on_message = on_message
+    p._send_packet = _noop
+    p.stream = aiomqttc.StreamConnection(_PieceReader(wire, piece), None, False)
+    while p.stream.at_eof() is False and (p.stream._buffer or p.stream.reader.data):
+        with _QuietLog():
+            if not await p.handle_packet():
+                break
+    return got
+
+
+async def test_messages_of_every_size_arrive_whole_however_the_bytes_come():
+    sizes = (0, 1, 100, 509, 510, 511, 512, 513, 1460, 3000, 20000)
+    for piece in (1, 7, 512, 1460, 100000):
+        wire = b""
+        expected = []
+        for i, size in enumerate(sizes):
+            message = (b"%d-abcdefghijklmnopqrstuvwxyz" % i * (size // 20 + 1))[:size]
+            wire += _publish_wire(b"t/%d" % i, message, qos=i % 2)
+            expected.append(("t/%d" % i, message))
+        assert_equal(await _deliver(wire, piece), expected)
+
+
+async def test_a_large_message_reaches_the_application_as_bytes():
+    got = await _deliver(_publish_wire(b"t", b"x" * 5000), 1460)
+    assert_true(isinstance(got[0][1], bytes))
+
+
+async def test_a_large_message_cut_short_is_not_delivered():
+    wire = _publish_wire(b"t", b"x" * 5000)[:3000]
+    assert_equal(await _deliver(wire, 1460), [])
+
+
+async def test_a_large_publish_shorter_than_its_topic_closes_the_connection():
+    # Remaining length 600, but the topic claims 60000 bytes.
+    wire = b"\x30" + _remaining_length(600) + b"\xea\x60" + b"x" * 598
+    p = _proto()
+    p.stream = aiomqttc.StreamConnection(_PieceReader(wire, 1460), None, False)
+    with _QuietLog():
+        assert_equal(await p.handle_packet(), False)
+
+
+class _Wire:
+    writer = True
+
+    def __init__(self):
+        self.sent = []
+
+    async def write(self, data, timeout=None):
+        self.sent.append(bytes(data))
+
+
+async def test_publish_goes_out_as_one_write_with_the_right_bytes():
+    for size in (0, 1, 120, 121, 16376, 16377, 70000):
+        p = _proto()
+        p.stream = wire = _Wire()
+        message = (b"0123456789" * (size // 10 + 1))[:size]
+        await p.publish("t/a", message, 0)
+        assert_equal(len(wire.sent), 1)
+        assert_equal(wire.sent[0], _publish_wire(b"t/a", message))
+
+
+async def test_publish_qos1_puts_the_packet_identifier_before_the_message():
+    p = _proto()
+    p.stream = wire = _Wire()
+    p._ack_timeout_sec = 0.02
+    with _QuietLog():
+        await p.publish("t", b"hello", 1)
+    assert_equal(wire.sent[0], _publish_wire(b"t", b"hello", qos=1, pid=1))

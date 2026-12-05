@@ -267,6 +267,7 @@ class StreamConnection:
         self.platform = self.MP if is_micropython else self.CPYTHON
         self._eof = False
         self._buffer = bytearray()
+        self._pos = 0  # read index into _buffer: what is before it was consumed
         self._debug = debug
         self._host = None
         self._port = None
@@ -441,6 +442,7 @@ class StreamConnection:
 
     async def read_until(self, delimiter: bytes, max_bytes=1024):
         """Read until delimiter or max_bytes is reached."""
+        self._compact()
         while delimiter not in self._buffer and len(self._buffer) < max_bytes:
             chunk = await self.read(64)
             if not chunk:
@@ -458,22 +460,66 @@ class StreamConnection:
             return bytes(result)
 
     _CHUNK = 512  # bytes asked of the socket at a time, at least
+    _MAX_PARTS = 32  # pieces of a large body kept before they are joined
 
     def at_eof(self) -> bool:
         return self._eof
 
+    def _compact(self):
+        """Drops the consumed part of the buffer."""
+        if self._pos:
+            self._buffer = self._buffer[self._pos :]
+            self._pos = 0
+
+    def _take(self, size: int) -> bytes:
+        """Returns up to size buffered bytes and moves the read index on.
+
+        One copy, of the bytes returned. The buffer itself is not sliced:
+        the fixed header is read a byte at a time, and slicing would copy
+        everything else that is waiting on each of those reads.
+        """
+        end = min(self._pos + size, len(self._buffer))
+        out = bytes(memoryview(self._buffer)[self._pos : end])
+        if end == len(self._buffer):
+            self._buffer = bytearray()
+            self._pos = 0
+        else:
+            self._pos = end
+        return out
+
     async def buffered_read(self, size: int):
-        while len(self._buffer) < size:
-            # Ask for more than is missing: whatever else has arrived comes in
-            # the same read and waits in the buffer. Each read is a round
-            # through the scheduler, and a packet would otherwise take three.
-            chunk = await self.read(max(size - len(self._buffer), self._CHUNK))
+        """Reads size bytes; fewer only if the connection ended first."""
+        have = len(self._buffer) - self._pos
+        if have >= size:
+            return self._take(size)
+        if size <= self._CHUNK:
+            while len(self._buffer) - self._pos < size:
+                # Ask for more than is missing: whatever else has arrived
+                # comes in the same read and waits in the buffer. Each read is
+                # a round through the scheduler, and a packet would otherwise
+                # take three.
+                missing = size - (len(self._buffer) - self._pos)
+                chunk = await self.read(max(missing, self._CHUNK))
+                if not chunk:
+                    break
+                self._compact()
+                self._buffer.extend(chunk)
+            return self._take(size)
+        # A large body does not go through the buffer: that would copy it in
+        # and copy it out again. Take what is buffered, read the rest in
+        # pieces of exactly what is missing, and join them once.
+        parts = [self._take(have)] if have else []
+        while have < size:
+            chunk = await self.read(size - have)
             if not chunk:
                 break
-            self._buffer.extend(chunk)
-        result = self._buffer[:size]
-        self._buffer = self._buffer[size:]
-        return bytes(result)
+            parts.append(chunk)
+            have += len(chunk)
+            if len(parts) >= self._MAX_PARTS:
+                # A socket that hands out crumbs: do not let the list grow
+                # to thousands of tiny objects.
+                parts = [b"".join(parts)]
+        return parts[0] if len(parts) == 1 else b"".join(parts)
 
     async def close(self):
         if self._debug:
@@ -891,8 +937,9 @@ class MQTTProtocol:
             bool: True if the message was acknowledged (for QoS 1) or sent (QoS 0),
                   False if the PUBACK was not received in time (QoS 1 only).
         """
-        packet = bytearray()
-        packet.extend(self._encode_string(topic))
+        # Topic and packet identifier; the message goes separately, see
+        # _send_packet.
+        packet = bytearray(self._encode_string(topic))
 
         if qos > 0:
             pid = pid or self._get_packet_id()
@@ -908,14 +955,13 @@ class MQTTProtocol:
             self._pending_order.append(pid)
         else:
             pid = 0
-        packet.extend(message)
 
         flags = qos << 1
         if retain:
             flags |= 1
 
         if qos != 1:
-            await self._send_packet(self.PUBLISH | flags, packet)
+            await self._send_packet(self.PUBLISH | flags, packet, message)
             return True
 
         # The receive loop sets the event when the PUBACK arrives, so the
@@ -923,7 +969,7 @@ class MQTTProtocol:
         acked = asyncio.Event()
         self._puback_events[pid] = acked
         try:
-            await self._send_packet(self.PUBLISH | flags, packet)
+            await self._send_packet(self.PUBLISH | flags, packet, message)
             await asyncio.wait_for(acked.wait(), self._ack_timeout_sec)
             if pid in self._pending_pubacks:
                 # Woken by close(): the connection went away, not a PUBACK.
@@ -1108,7 +1154,8 @@ class MQTTProtocol:
                 self._log("handle_packet: Stream is closed or at EOF.")
                 return False  # Indicate connection issue
 
-            resp = await self._read_packet()  # This can raise TimeoutError
+            # This can raise TimeoutError
+            resp = await self._read_packet(True)
             if not resp:
                 if self.stream.at_eof():
                     # Reads wait for data, so nothing read means the broker
@@ -1118,7 +1165,9 @@ class MQTTProtocol:
                 await asyncio.sleep(0.05)
                 return True
 
-            packet_type, payload = resp
+            packet_type, payload = resp[0], resp[1]
+            # A PUBLISH read in two parts brings its message separately.
+            message = resp[2] if len(resp) > 2 else None
             self.client.last_rx = ticks_ms()
 
             # A packet a broker cannot send, or with reserved flags changed, is
@@ -1154,7 +1203,7 @@ class MQTTProtocol:
                     if qos == 1:
                         await self._send_packet(self.PUBACK, struct.pack("!H", pid))
 
-                msg_payload = payload[offset:]
+                msg_payload = payload[offset:] if message is None else message
 
                 if topic in self.client.subscriptions:
                     cb = self.client.subscriptions[topic]
@@ -1219,7 +1268,14 @@ class MQTTProtocol:
             return False
         return True
 
-    async def _read_packet(self):
+    async def _read_packet(self, split: bool = False):
+        """Reads one packet. Returns (packet_type, payload), or None.
+
+        With ``split``, a PUBLISH comes back as (packet_type, head, message):
+        the topic and packet identifier in ``head`` and the message on its
+        own, read straight into the object the application receives instead
+        of being sliced out of the whole payload afterwards.
+        """
         header = await self.stream.buffered_read(1)
         if not header:
             # log("No data received (header), stream might be closed by peer.")
@@ -1245,15 +1301,17 @@ class MQTTProtocol:
             if multiplier > 128 * 128 * 128:
                 raise ProtocolViolation("remaining length longer than 4 bytes")
 
-        payload = (
-            await self.stream.buffered_read(remaining_length)
-            if remaining_length > 0
-            else b""
-        )
-        if payload is None or len(payload) < remaining_length:
-            # The connection ended inside the packet. What did arrive is not
-            # a packet, so it must not reach the application.
-            self._log("Connection closed in the middle of a packet")
+        # Only worth it for a large message: for a small one the extra reads
+        # cost more than the copy they save.
+        if (
+            split
+            and packet_type & 0xF0 == self.PUBLISH
+            and remaining_length > StreamConnection._CHUNK
+        ):
+            return await self._read_publish(packet_type, remaining_length)
+
+        payload = await self._read_exactly(remaining_length)
+        if payload is None:
             return None
 
         if self.client.verbose >= 2:
@@ -1265,13 +1323,59 @@ class MQTTProtocol:
 
         return packet_type, payload
 
-    async def _send_packet(self, packet_type: int, payload: bytes):
+    async def _read_exactly(self, size: int):
+        """Reads size bytes of a packet; None if the connection ended first."""
+        if size <= 0:
+            return b""
+        data = await self.stream.buffered_read(size)
+        if data is None or len(data) < size:
+            # The connection ended inside the packet. What did arrive is not
+            # a packet, so it must not reach the application.
+            self._log("Connection closed in the middle of a packet")
+            return None
+        return data
+
+    async def _read_publish(self, packet_type: int, remaining_length: int):
+        """Reads a PUBLISH in two parts: (packet_type, head, message)."""
+        head = await self._read_exactly(2)
+        if head is None:
+            return None
+        head_length = 2 + ((head[0] << 8) | head[1])
+        if packet_type & 0x06:
+            head_length += 2  # packet identifier
+        if head_length > remaining_length:
+            raise ProtocolViolation("PUBLISH shorter than its topic")
+        rest = await self._read_exactly(head_length - 2)
+        if rest is None:
+            return None
+        message = await self._read_exactly(remaining_length - head_length)
+        if message is None:
+            return None
+        head += rest
+
+        if self.client.verbose >= 2:
+            dump_array(
+                head,
+                header=f"Received packet: {packet_type}",
+                logger=self._log,
+            )
+            dump_array(message, header="Message", logger=self._log)
+
+        return packet_type, head, message
+
+    async def _send_packet(self, packet_type: int, payload: bytes, tail: bytes = b""):
         """
         Constructs the full MQTT packet (header + payload) and sends it.
+
+        The packet is built in one buffer of its exact size and sent in one
+        write. ``tail`` is copied after ``payload``: PUBLISH passes the
+        message there, so it is copied once, into the packet, and not first
+        into a payload and then into the packet.
 
         Args:
             packet_type: The MQTT packet type (e.g., PUBLISH, SUBSCRIBE).
             payload: The packet-specific payload.
+            tail: More payload, placed after ``payload``.
 
         Raises:
             Exception: If writing to the stream fails.
@@ -1279,23 +1383,29 @@ class MQTTProtocol:
         if not self.stream or not self.stream.writer:
             raise ConnectionError("Cannot send packet, stream is not available.")
 
-        remaining_length = len(payload)
-        remaining_bytes = bytearray()
-        while True:
-            byte = remaining_length % 128
-            remaining_length //= 128
-            if remaining_length > 0:
-                byte |= 0x80  # Set continuation bit
-            remaining_bytes.append(byte)
-            if remaining_length == 0:
-                break
+        head_len = len(payload)
+        body_len = head_len + len(tail)
+        length_bytes = 1
+        n = body_len
+        while n > 127:
+            n >>= 7
+            length_bytes += 1
 
-        packet = bytearray([packet_type]) + remaining_bytes + payload
+        packet = bytearray(1 + length_bytes + body_len)
+        packet[0] = packet_type
+        n = body_len
+        for i in range(1, length_bytes + 1):
+            packet[i] = (n & 0x7F) | (0x80 if n > 127 else 0)
+            n >>= 7
+        start = 1 + length_bytes
+        packet[start : start + head_len] = payload
+        if tail:
+            packet[start + head_len :] = tail
 
         if self.client.verbose >= 2:
             dump_array(
                 packet,
-                header=f"Sending packet type: {packet_type:#02x}, len: {len(payload)}",
+                header=f"Sending packet type: {packet_type:#02x}, len: {body_len}",
                 logger=self._log,
             )
 
@@ -1409,10 +1519,8 @@ class MQTTProtocol:
                         self._log(f"Retry failed for PID {pid}: {e}")
 
     async def _resend_qos1(self, pid, topic, message, qos, retain, dup=False):
-        packet = bytearray()
-        packet.extend(self._encode_string(topic))
+        packet = bytearray(self._encode_string(topic))
         packet.extend(struct.pack("!H", pid))
-        packet.extend(message)
 
         flags = qos << 1
         if retain:
@@ -1420,7 +1528,7 @@ class MQTTProtocol:
         if dup:
             flags |= 0x08  # DUP flag for resend
 
-        await self._send_packet(self.PUBLISH | flags, packet)
+        await self._send_packet(self.PUBLISH | flags, packet, message)
 
 
 class MQTTClient:
