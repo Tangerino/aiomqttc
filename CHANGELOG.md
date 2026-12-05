@@ -12,6 +12,18 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Upgrading from 1.0.x
+
+Two changes can affect an existing application. Neither changes the API.
+
+- **The log is quiet by default.** With `verbose=0`, which is the default,
+  only errors and disconnections are logged. If you relied on seeing
+  "Connected", "Subscribed to ..." or the loop messages, pass `verbose=1`.
+  The one line per PUBACK is now `verbose=2` only.
+- **A malformed PUBLISH closes the connection.** A PUBLISH whose topic length
+  is larger than the packet used to be delivered with its topic cut short. A
+  correct broker never sends one.
+
 ### Added
 
 - `MQTTClient(logger=...)`: a callable that receives every log line instead
@@ -20,7 +32,7 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ### Changed
 
-- `verbose` now controls what is logged. With the default `verbose=0` only
+- **Breaking:** `verbose` now controls what is logged. With the default `verbose=0` only
   errors and disconnections are logged. Routine lines (connected, subscribed,
   the loops starting and stopping) need `verbose=1`, and the line for each
   PUBACK, SUBACK and UNSUBACK needs `verbose=2`. They used to be printed
@@ -34,14 +46,13 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
   application receives. On an ESP32-P4, for an 8 kB message, the memory
   allocated per publish went from 17.1 kB to 9.0 kB, and per message received
   from 46.5 kB to 22.0 kB.
-- A PUBLISH whose topic length is larger than the packet now closes the
-  connection. Its topic used to be cut short without an error.
+- **Breaking:** a PUBLISH whose topic length is larger than the packet now
+  closes the connection. Its topic used to be cut short without an error.
 
 ### Fixed
 
 - With `verbose=2` every packet dump failed and logged
   `ERROR - dump_array` instead of the packet.
-
 - On MicroPython, two tasks writing at the same time could put the same bytes
   on the wire twice when the socket took only part of a packet: a publish
   while a PUBACK or a PINGREQ was going out, with a large payload or a slow

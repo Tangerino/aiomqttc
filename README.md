@@ -226,6 +226,29 @@ MQTTClient(client_id=None, server=None, port=1883, user=None,
 - max_pending: With `clean_session=False`, how many unacknowledged QoS 1
   messages are kept to be sent again on reconnection (default: 16; 0 keeps none)
 
+### Logging
+
+By default the client logs only errors and disconnections. `verbose` adds more:
+
+| `verbose` | What is logged |
+|---|---|
+| 0 (default) | errors and disconnections |
+| 1 | also routine events: connected, subscribed, the loops starting and stopping |
+| 2 | also one line per PUBACK, SUBACK and UNSUBACK, and a dump of every packet |
+
+The lines are printed with a timestamp. To send them somewhere else, or to
+drop them, pass a `logger`. It receives each line without the timestamp:
+
+```python
+def to_my_log(message):
+    my_app_log.info("mqtt: " + message)
+
+client = MQTTClient(server="broker.example.com", verbose=1, logger=to_my_log)
+```
+
+Versions before 1.1.0 printed the routine and per-message lines whatever
+`verbose` was. Pass `verbose=1` to see the routine lines again.
+
 ### Non-blocking DNS (optional)
 
 On MicroPython, `asyncio.open_connection` looks the broker name up with a
