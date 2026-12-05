@@ -15,6 +15,8 @@ class _FakeClient:
     verbose = 0
     clean_session = True
     max_pending = 16
+    ack_timeout = 5
+    local_addr = None
     on_message = None
     on_ping = None
     last_rx = 0
@@ -848,3 +850,192 @@ async def test_publish_qos1_puts_the_packet_identifier_before_the_message():
     with _QuietLog():
         await p.publish("t", b"hello", 1)
     assert_equal(wire.sent[0], _publish_wire(b"t", b"hello", qos=1, pid=1))
+
+
+async def test_a_confirmed_subscription_is_a_routine_line():
+    # SUBACK for packet identifier 1, QoS 0 granted.
+    for verbose, expected in ((0, []), (1, ["Subscription to a/b confirmed"])):
+        p, lines = _logging_proto(verbose, b"\x90\x03\x00\x01\x00")
+        p.client.subscriptions["a/b"] = {"pid": 1, "qos": 0, "confirmed": False}
+        assert_equal(await p.handle_packet(), True)
+        assert_equal(lines, expected)
+
+
+# --- how long a QoS 1 publish waits [issue 22] -----------------------------
+
+
+def test_client_takes_ack_timeout_and_refuses_a_bad_one():
+    assert_equal(aiomqttc.MQTTClient(client_id="cid").ack_timeout, 5)
+    assert_equal(aiomqttc.MQTTClient(client_id="cid", ack_timeout=15).ack_timeout, 15)
+    for bad in (0, -1):
+        refused = False
+        try:
+            aiomqttc.MQTTClient(client_id="cid", ack_timeout=bad)
+        except ValueError:
+            refused = True
+        assert_true(refused)
+
+
+async def test_ack_timeout_is_how_long_publish_waits_for_the_puback():
+    client = aiomqttc.MQTTClient(client_id="cid", ack_timeout=0.05)
+    p = client.protocol
+    p.stream = _OpenStream()
+    p._send_packet = _noop
+    t0 = aiomqttc.ticks_ms()
+    with _QuietLog():
+        assert_equal(await p.publish("a", b"1", 1), False)
+    waited = aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0)
+    assert_true(40 <= waited < 1000)
+
+
+def test_the_old_private_name_still_reaches_the_timeout():
+    client = aiomqttc.MQTTClient(client_id="cid")
+    client.protocol._ack_timeout_sec = 15
+    assert_equal(client.ack_timeout, 15)
+    assert_equal(client.protocol._ack_timeout_sec, 15)
+
+
+# --- subscribe() that waits for the answer [issue 23] ----------------------
+
+
+def _waiting_client(answer=b""):
+    """A client whose next packet from the broker is ``answer``."""
+    client = aiomqttc.MQTTClient(client_id="cid", ack_timeout=0.05)
+    client.connected = True
+    p = client.protocol
+    p._send_packet = _noop
+    p.stream = aiomqttc.StreamConnection(_FakeReader(answer), None, False)
+    return client
+
+
+async def _answer_soon(client):
+    await asyncio.sleep(0.01)
+    with _QuietLog():
+        await client.protocol.handle_packet()
+
+
+async def _with_answer(client, request):
+    result, _ = await asyncio.gather(request, _answer_soon(client))
+    return result
+
+
+async def test_subscribe_returns_at_once_unless_asked_to_wait():
+    client = _waiting_client()
+    assert_is_none(await client.subscribe("a/b", 1))
+    assert_equal(client.subscriptions["a/b"]["confirmed"], False)
+
+
+async def test_subscribe_wait_is_true_when_the_broker_grants():
+    client = _waiting_client(b"\x90\x03\x00\x01\x01")
+    ok = await _with_answer(client, client.subscribe("a/b", 1, wait=True, timeout=1))
+    assert_equal(ok, True)
+    assert_equal(client.subscriptions["a/b"]["confirmed"], True)
+
+
+async def test_subscribe_wait_is_false_when_the_broker_refuses():
+    client = _waiting_client(b"\x90\x03\x00\x01\x80")
+    ok = await _with_answer(client, client.subscribe("a/b", 1, wait=True, timeout=1))
+    assert_equal(ok, False)
+    assert_equal(client.subscriptions["a/b"].get("refused"), True)
+
+
+async def test_subscribe_wait_is_false_after_the_timeout():
+    client = _waiting_client()
+    t0 = aiomqttc.ticks_ms()
+    assert_equal(await client.subscribe("a/b", 1, wait=True), False)
+    waited = aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0)
+    assert_true(40 <= waited < 1000)  # ack_timeout, 0.05 s here
+
+
+async def test_subscribe_wait_is_false_at_once_when_the_connection_closes():
+    client = _waiting_client()
+
+    async def close_soon():
+        await asyncio.sleep(0.01)
+        await client.protocol.close()
+
+    t0 = aiomqttc.ticks_ms()
+    ok, _ = await asyncio.gather(
+        client.subscribe("a/b", 1, wait=True, timeout=5), close_soon()
+    )
+    assert_equal(ok, False)
+    assert_true(aiomqttc.ticks_diff(aiomqttc.ticks_ms(), t0) < 1000)
+
+
+async def test_an_answer_to_another_request_does_not_end_the_wait():
+    client = _waiting_client(b"\x90\x03\x00\x63\x00")  # SUBACK for pid 99
+    ok = await _with_answer(client, client.subscribe("a/b", 1, wait=True))
+    assert_equal(ok, False)
+
+
+async def test_unsubscribe_wait_is_true_when_the_broker_answers():
+    client = _waiting_client(b"\xb0\x02\x00\x01")
+    client.subscriptions["a/b"] = {"pid": 9, "qos": 0, "confirmed": True}
+    ok = await _with_answer(client, client.unsubscribe("a/b", wait=True, timeout=1))
+    assert_equal(ok, True)
+    assert_true("a/b" not in client.subscriptions)
+
+
+# --- keep-alive timing [issue 25] ------------------------------------------
+
+
+def test_keep_alive_times_default_to_fractions_of_keepalive():
+    client = aiomqttc.MQTTClient(client_id="cid", keepalive=240)
+    assert_equal(client._ping_after_ms(), 120_000)
+    assert_equal(client._dead_after_ms(), 360_000)
+
+
+def test_keep_alive_times_can_be_chosen():
+    client = aiomqttc.MQTTClient(
+        client_id="cid", keepalive=240, ping_interval=60, silence_timeout=240
+    )
+    assert_equal(client._ping_after_ms(), 60_000)
+    assert_equal(client._dead_after_ms(), 240_000)
+    for bad in ({"ping_interval": 0}, {"silence_timeout": -1}):
+        refused = False
+        try:
+            aiomqttc.MQTTClient(client_id="cid", **bad)
+        except ValueError:
+            refused = True
+        assert_true(refused)
+
+
+async def _keep_alive_once(client, silent_ms):
+    """Runs the keep-alive loop once, ``silent_ms`` after the last packet."""
+    seen = []
+
+    async def ping():
+        seen.append("ping")
+
+    async def handle_disconnect(return_code=None):
+        seen.append("closed")
+        client.connected = False
+
+    client.protocol.ping = ping
+    client.handle_disconnect = handle_disconnect
+    client.connected = True
+    now = aiomqttc.ticks_ms()
+    client.last_rx = client.last_ping = aiomqttc.ticks_add(now, -silent_ms)
+
+    async def stop_soon():
+        await asyncio.sleep(0.05)
+        client.connected = False
+
+    with _QuietLog():
+        await asyncio.gather(client._keep_alive(), stop_soon())
+    return seen
+
+
+async def test_ping_interval_and_silence_timeout_drive_the_keep_alive():
+    def client(**times):
+        return aiomqttc.MQTTClient(client_id="cid", keepalive=240, **times)
+
+    # 70 s of silence: nothing by default, a ping with ping_interval=60.
+    assert_equal(await _keep_alive_once(client(), 70_000), [])
+    assert_equal(await _keep_alive_once(client(ping_interval=60), 70_000), ["ping"])
+    # 250 s: a ping by default, the connection closed with silence_timeout=240.
+    assert_equal(await _keep_alive_once(client(), 250_000), ["ping"])
+    assert_equal(
+        await _keep_alive_once(client(silence_timeout=240), 250_000),
+        ["ping", "closed"],
+    )
