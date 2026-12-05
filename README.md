@@ -3,7 +3,7 @@
 An asynchronous MQTT client implementation compatible with both standard Python and MicroPython environments,
 particularly optimized for ESP32 platforms.
 
-Tested with version 1.2.0:
+Tested with version 1.2.1:
 
 | Runtime | Unit tests | MQTT conformance and interoperability |
 |---|---|---|
