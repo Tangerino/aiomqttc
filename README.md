@@ -206,7 +206,7 @@ MQTTClient Class
 ```python
 MQTTClient(client_id=None, server=None, port=1883, user=None,
            password=None, keepalive=60, ssl=False, ssl_params=None,
-           verbose=0, resolver=None, max_pending=16)
+           verbose=0, resolver=None, max_pending=16, logger=None)
 ```
 ### Parameters
 - client_id: Unique client identifier (auto-generated if not provided)
@@ -217,7 +217,11 @@ MQTTClient(client_id=None, server=None, port=1883, user=None,
 - keepalive: Keepalive interval in seconds (default: 60)
 - ssl: Enable SSL/TLS connection (default: False)
 - ssl_params: SSL parameters as dictionary
-- verbose: Logging verbosity (0-2)
+- verbose: Logging verbosity. 0: errors and disconnections only; 1: also
+  routine events (connected, subscribed, loops starting and stopping); 2: also
+  one line per message and packet dumps
+- logger: Optional callable `logger(message)` that receives the log lines
+  instead of `print` (default: None, lines are printed with a timestamp)
 - resolver: Optional coroutine function that resolves the broker name (see below)
 - max_pending: With `clean_session=False`, how many unacknowledged QoS 1
   messages are kept to be sent again on reconnection (default: 16; 0 keeps none)

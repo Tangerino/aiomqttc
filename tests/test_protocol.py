@@ -666,3 +666,76 @@ async def test_three_tasks_writing_at_once_keep_their_packets_whole():
     assert_equal(len(wire), 33)
     for p in packets:
         assert_true(p in wire)
+
+
+# --- what gets logged, and where --------------------------------------------
+
+
+def _logging_proto(verbose, data):
+    lines = []
+    p = _proto()
+    p.client.verbose = verbose
+    p.client.logger = lines.append
+    p.stream = aiomqttc.StreamConnection(_FakeReader(data), None, False)
+    return p, lines
+
+
+_PUBACK_1 = b"\x40\x02\x00\x01"
+
+
+async def test_per_message_lines_need_verbose_2():
+    for verbose, expected in ((0, []), (1, []), (2, ["PUBACK received for PID 1"])):
+        p, lines = _logging_proto(verbose, _PUBACK_1)
+        assert_equal(await p.handle_packet(), True)
+        assert_equal([x for x in lines if "PUBACK" in x], expected)
+
+
+async def test_errors_are_logged_even_with_verbose_0():
+    p, lines = _logging_proto(0, b"")
+    assert_equal(await p.handle_packet(), False)
+    assert_equal(lines, ["handle_packet: connection closed by the broker."])
+
+
+async def test_logger_gets_the_message_without_a_timestamp():
+    p, lines = _logging_proto(2, _PUBACK_1)
+    await p.handle_packet()
+    assert_true("PUBACK received for PID 1" in lines)
+
+
+async def test_verbose_2_dumps_the_packet_to_the_logger():
+    # dump_array() used to fail on every call and log an error instead.
+    p, lines = _logging_proto(2, _PUBACK_1)
+    await p.handle_packet()
+    text = "\n".join(lines)
+    assert_true("Received packet" in text)
+    assert_true("ERROR" not in text)
+
+
+async def test_without_a_logger_lines_go_to_log():
+    printed = []
+    p = _proto()
+    p.stream = aiomqttc.StreamConnection(_FakeReader(b""), None, False)
+    keep, aiomqttc.log = aiomqttc.log, printed.append
+    try:
+        await p.handle_packet()
+    finally:
+        aiomqttc.log = keep
+    assert_equal(printed, ["handle_packet: connection closed by the broker."])
+
+
+async def _client_lines(verbose):
+    lines = []
+    client = aiomqttc.MQTTClient(
+        client_id="cid", server="broker.test", verbose=verbose, logger=lines.append
+    )
+    with _FakeOpen():
+        await client.connect(timeout_sec=1)  # the fake stream is at EOF: no CONNACK
+    return lines
+
+
+async def test_routine_lines_need_verbose_1():
+    quiet = await _client_lines(0)
+    assert_true(len(quiet) > 0)  # the failure itself is reported
+    assert_equal([x for x in quiet if "Connecting to" in x], [])
+    chatty = await _client_lines(1)
+    assert_equal(len([x for x in chatty if "Connecting to" in x]), 1)

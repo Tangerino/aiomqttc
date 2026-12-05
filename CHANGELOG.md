@@ -12,7 +12,25 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Added
+
+- `MQTTClient(logger=...)`: a callable that receives every log line instead
+  of `print`, so an application can route them to its own log or drop them
+  ([#18](https://github.com/Tangerino/aiomqttc/issues/18)).
+
+### Changed
+
+- `verbose` now controls what is logged. With the default `verbose=0` only
+  errors and disconnections are logged. Routine lines (connected, subscribed,
+  the loops starting and stopping) need `verbose=1`, and the line for each
+  PUBACK, SUBACK and UNSUBACK needs `verbose=2`. They used to be printed
+  always. Set `verbose=1` to get the previous output back, without the
+  per-message lines.
+
 ### Fixed
+
+- With `verbose=2` every packet dump failed and logged
+  `ERROR - dump_array` instead of the packet.
 
 - On MicroPython, two tasks writing at the same time could put the same bytes
   on the wire twice when the socket took only part of a packet: a publish
