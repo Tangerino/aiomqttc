@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+## [1.0.11] - 2026-12-05
+
 ### Added
 
 - `MQTTClient(max_pending=16)`: how many unacknowledged QoS 1 messages a
