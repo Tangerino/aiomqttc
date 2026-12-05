@@ -12,6 +12,17 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- "Subscription to ... confirmed" was still logged with `verbose=0`. It is a
+  routine line and now needs `verbose=1`, as documented.
+- README: the basic usage example used callback signatures the client does
+  not call (`on_connect(client, userdata, flags, rc)` and
+  `on_message(topic, message, retain)`), so it failed on connection. They are
+  `on_connect(client, rc)` and `on_message(client, topic, message, retain)`.
+- README: the "Tested on" note named a board and a MicroPython version from
+  2025. It now lists what version 1.1.0 was run on.
+
 ## [1.1.0] - 2026-12-05
 
 ### Upgrading from 1.0.x

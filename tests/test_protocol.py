@@ -848,3 +848,12 @@ async def test_publish_qos1_puts_the_packet_identifier_before_the_message():
     with _QuietLog():
         await p.publish("t", b"hello", 1)
     assert_equal(wire.sent[0], _publish_wire(b"t", b"hello", qos=1, pid=1))
+
+
+async def test_a_confirmed_subscription_is_a_routine_line():
+    # SUBACK for packet identifier 1, QoS 0 granted.
+    for verbose, expected in ((0, []), (1, ["Subscription to a/b confirmed"])):
+        p, lines = _logging_proto(verbose, b"\x90\x03\x00\x01\x00")
+        p.client.subscriptions["a/b"] = {"pid": 1, "qos": 0, "confirmed": False}
+        assert_equal(await p.handle_packet(), True)
+        assert_equal(lines, expected)

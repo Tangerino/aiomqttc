@@ -1244,7 +1244,7 @@ class MQTTProtocol:
                             else:
                                 sub["confirmed"] = True
                                 sub["granted_qos"] = granted_qos
-                                self._log(f"Subscription to {topic} confirmed")
+                                self._log(f"Subscription to {topic} confirmed", 1)
                             break
 
             elif packet_type == self.UNSUBACK:

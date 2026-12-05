@@ -3,10 +3,17 @@
 An asynchronous MQTT client implementation compatible with both standard Python and MicroPython environments,
 particularly optimized for ESP32 platforms.
 
-Tested on:
-- ESP32-PICO
-  - MicroPython v1.23.0
-  - RAM: 2MB
+Tested with version 1.1.0:
+
+| Runtime | Unit tests | MQTT conformance and interoperability |
+|---|---|---|
+| CPython 3.13 | yes | yes |
+| MicroPython 1.29.0, unix port | yes | yes |
+| MicroPython 1.29.0, ESP32-P4 over Wi-Fi | yes | yes |
+
+Earlier versions were also run on an ESP32-P4 with MicroPython 1.27.0 and on
+the unix port of MicroPython 1.26.0. See [CONFORMANCE.md](CONFORMANCE.md) for
+the conformance matrix.
 
 ## Features
 
@@ -130,13 +137,13 @@ import asyncio
 from aiomqttc import MQTTClient
 
 
-async def on_connect_callback(client, userdata, flags, rc):
+async def on_connect_callback(client, rc):
     print(f"Connected with result code {rc}")
     # Subscribe to a topic
     await client.subscribe("home/+/status", qos=1)
 
 
-async def message_callback(topic, message, retain):
+async def message_callback(client, topic, message, retain):
     print(f"Received message on {topic}: {message}")
 
 
@@ -162,7 +169,7 @@ async def main():
     try:
         while True:
             # Publish a message
-            await client.publish("home/status", "online", qos=1, retain=True)
+            await client.publish("home/kitchen/status", "online", qos=1, retain=True)
             await asyncio.sleep(1)
     except KeyboardInterrupt:
         await client.disconnect()
